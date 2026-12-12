@@ -11,7 +11,7 @@
 
 ## 一、核心特性
 
-- **通电即用 · 断电无忧**：随原车电门供电，开机至 CarPlay 首次连接实测 **4.6–7.9 秒**；系统启用 `OverlayFS` 只读根文件系统 + 持久化回写（`relay/persist.py`），熄火直接断电不损 TF 卡。
+- **通电即用 · 断电无忧**：随原车电门供电；系统启用 `OverlayFS` 只读根文件系统 + 持久化回写（`relay/persist.py`），熄火直接断电不损 TF 卡。
 - **独立双模无线手机互联**：
   - **无线 CarPlay**（`relay/carplay_engine.py`）：内置 AirPlay RTSP + Pair-Setup / Pair-Verify + MFiSAP + 蓝牙 HFP-AG / iAP2 引导，支持 `0x4E0B` 校时、日夜深色模式自动切换、OEM「KOVE」图标回主桌面。
   - **原生 CarLife / CarWith / Jovi InCar**（`relay/carlife_receiver.py`）：内置 Protobuf 与 TCP `7240 / 8240 / 9240` + UDP 发现 + 客户端主动回连，支持手把硬按键注入。
@@ -77,7 +77,7 @@ MoTouBox/
 - 系统刷写与初始部署见 [02_SETUP_AND_FLASHING.md](docs/02_SETUP_AND_FLASHING.md)。
 
 ### 2. 首次上车配对
-1. 打开摩托车电门给 MoTouBox 通电，等待约 8–10 秒完成启动。
+1. 打开摩托车电门给 MoTouBox 通电，等待约 20 秒完成启动。
 2. 手机打开蓝牙搜索并连接 **`KOVE`**（可在 Web 控制台修改名称），确认配对并允许 CarPlay / 通讯录权限。
 3. 手机连接 MoTouBox 5GHz 热点（默认名称 `KOVE`），浏览器访问 **`http://192.168.50.1:8080`**：
    - 在「仪表 Wi-Fi 连接」中扫描并连接原车仪表热点（盒子会自动记住并在开机时自愈重连）；
