@@ -448,10 +448,11 @@ class SiQiZero3WDaemon:
                     self._last_bike_wifi_heal_s = now_m
                     self._bike_wifi_heal_inflight = True
                     logger.warning(
-                        "Cluster 17818 online but 15456 video stalled (hb=%s) -> reassociating %s to refresh cluster session",
+                        "Cluster 17818 online but 15456 video stalled (hb=%s) -> disconnecting 17818 & reconnecting %s",
                         self.cluster.is_heartbeat_connected(),
                         self.wifi_manager.interface,
                     )
+                    self.cluster.disconnect_control()
                     threading.Thread(
                         target=self._run_bike_wifi_heal,
                         args=("cluster_stall",),

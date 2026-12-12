@@ -164,6 +164,16 @@ class KoveClusterServer:
     def is_heartbeat_connected(self) -> bool:
         return self._hb_client is not None
 
+    def disconnect_control(self) -> None:
+        """Close any stale 17818/15457 sockets so the cluster re-registers cleanly."""
+        with self._lock:
+            ctrl = self._ctrl_client
+            self._ctrl_client = None
+            hb = self._hb_client
+            self._hb_client = None
+        self._close_quietly(ctrl)
+        self._close_quietly(hb)
+
     def is_video_active(self) -> bool:
         return self._vid_client is not None
 

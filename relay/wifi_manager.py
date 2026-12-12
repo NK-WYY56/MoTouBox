@@ -484,14 +484,26 @@ class BikeWifiManager:
                 return {"action": "dhcp_only", **st}
 
             if connected:
-                logger.warning(
-                    "wlan_bike heal (%s): associated (%s, %s) but cluster 17818 offline -> reassociating",
-                    reason,
-                    ssid,
-                    ip_addr,
-                )
-                self._run_cmd(["wpa_cli", "-i", self.interface, "reassociate"], 4.0)
-                self._sleep(1.5)
+                if reason == "cluster_stall":
+                    logger.warning(
+                        "wlan_bike heal (%s): forcing disconnect/reconnect (%s, %s) to reset cluster session",
+                        reason,
+                        ssid,
+                        ip_addr,
+                    )
+                    self._run_cmd(["wpa_cli", "-i", self.interface, "disconnect"], 3.0)
+                    self._sleep(1.0)
+                    self._run_cmd(["wpa_cli", "-i", self.interface, "reconnect"], 4.0)
+                    self._sleep(2.5)
+                else:
+                    logger.warning(
+                        "wlan_bike heal (%s): associated (%s, %s) but cluster 17818 offline -> reassociating",
+                        reason,
+                        ssid,
+                        ip_addr,
+                    )
+                    self._run_cmd(["wpa_cli", "-i", self.interface, "reassociate"], 4.0)
+                    self._sleep(1.5)
                 st_mid = self.get_status()
                 if st_mid.get("connected") and not st_mid.get("ip"):
                     self._run_cmd(["dhclient", "-1", self.interface], 8.0)
