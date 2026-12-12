@@ -4,7 +4,7 @@
 > 基于 **Radxa Zero 3W（RK3566 1GB）+ `MoTouBox_V1.0` 车规扩展板 + 3D 打印外壳**，实车已跑通 **凯越 450RR（思骑 TFT 1280×640，`SV=3.0.7 / CV=1`）**。
 
 - **当前正式版固件**：`v1.0.31`（[motou-box-v1.0.31.ota.zip](dist/motou-box-v1.0.31.ota.zip)）
-- **最新测试版固件**：`v1.0.32-beta2`（[motou-box-v1.0.32-beta2.ota.zip](dist/motou-box-v1.0.32-beta2.ota.zip) —— 新增网页端 Wi-Fi/蓝牙信号实时显示 + BLE 热重启/晚加密竞态修复）
+- **最新测试版固件**：`v1.0.32-beta3`（[motou-box-v1.0.32-beta3.ota.zip](dist/motou-box-v1.0.32-beta3.ota.zip) —— 新增信号显示 + BLE 竞态/残留句柄清理 + HCI 实时 RSSI + 17818 假死自动重连进全屏）
 - **完整项目进度与路线图**：详见 [PROJECT_STATUS_AND_ROADMAP.md](PROJECT_STATUS_AND_ROADMAP.md)
 
 ---

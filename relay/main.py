@@ -176,6 +176,9 @@ class SiQiZero3WDaemon:
         self._cluster_lost_since_s: Optional[float] = None
         self._last_bike_wifi_heal_s = 0.0
         self._bike_wifi_heal_inflight = False
+        self._fullscreen_trigger_mono: Optional[float] = None
+        self._fullscreen_retry_count = 0
+        self._fullscreen_wifi_healed = False
         self._stop_evt = threading.Event()
         self._launcher_render_evt = threading.Event()
         self._launcher_force_render = False
@@ -381,6 +384,13 @@ class SiQiZero3WDaemon:
             name="WifiPowerSaveOff",
             daemon=True,
         ).start()
+        if self._fullscreen_wifi_healed:
+            self._fullscreen_wifi_healed = False
+            st = self.state_store.snapshot()
+            if st.auto_fullscreen_enabled and not self.gpio.manual_exit_locked:
+                self._fullscreen_trigger_mono = time.monotonic()
+                self.gpio.trigger_auto_fullscreen(st.sim_trigger_duration_ms, force=True)
+                return
         self._maybe_trigger_auto_fullscreen()
 
     def _on_cluster_control_disconnected(self) -> None:
@@ -404,11 +414,50 @@ class SiQiZero3WDaemon:
             self._bike_wifi_heal_inflight = False
 
     def _maybe_heal_bike_cluster_link(self, now_m: float) -> None:
-        """Self-heal wlan_bike (wpa_cli + DHCP) both on slow boot-up and after 17818 drops."""
+        """Self-heal wlan_bike (wpa_cli + DHCP) on slow boot, 17818 drops, or stalled 15456 video."""
         if sys.platform != "linux":
             return
         if self.cluster.is_control_connected():
             self._cluster_lost_since_s = None
+            if self.cluster.is_video_active() or self.gpio.manual_exit_locked:
+                self._fullscreen_trigger_mono = None
+                self._fullscreen_retry_count = 0
+                return
+            st = self.state_store.snapshot()
+            if (
+                st.auto_fullscreen_enabled
+                and self._fullscreen_trigger_mono is not None
+                and not self._bike_wifi_heal_inflight
+            ):
+                elapsed = now_m - self._fullscreen_trigger_mono
+                if self._fullscreen_retry_count == 0 and elapsed >= 6.0:
+                    self._fullscreen_retry_count = 1
+                    logger.warning(
+                        "Cluster 17818 online but 15456 video not active after %.1fs -> refreshing 17818 handshake & retrying SIM_TRIGGER",
+                        elapsed,
+                    )
+                    self.cluster.send_handshake_refresh()
+                    self.gpio.trigger_auto_fullscreen(st.sim_trigger_duration_ms, force=True)
+                elif (
+                    not self._fullscreen_wifi_healed
+                    and elapsed >= 14.0
+                    and (self._last_bike_wifi_heal_s <= 0.0 or (now_m - self._last_bike_wifi_heal_s) >= 20.0)
+                    and self.wifi_manager.list_saved_networks()
+                ):
+                    self._fullscreen_wifi_healed = True
+                    self._last_bike_wifi_heal_s = now_m
+                    self._bike_wifi_heal_inflight = True
+                    logger.warning(
+                        "Cluster 17818 online but 15456 video stalled (hb=%s) -> reassociating %s to refresh cluster session",
+                        self.cluster.is_heartbeat_connected(),
+                        self.wifi_manager.interface,
+                    )
+                    threading.Thread(
+                        target=self._run_bike_wifi_heal,
+                        args=("cluster_stall",),
+                        name="BikeWifiHeal",
+                        daemon=True,
+                    ).start()
             return
         if self._bike_wifi_heal_inflight:
             return
@@ -1102,7 +1151,11 @@ class SiQiZero3WDaemon:
             or self.carplay_engine.is_control_connected()
         )
         if phone_ready:
-            self.gpio.trigger_auto_fullscreen(st.sim_trigger_duration_ms, force=False)
+            ok = bool(self.gpio.trigger_auto_fullscreen(st.sim_trigger_duration_ms, force=False))
+            if ok:
+                self._fullscreen_trigger_mono = time.monotonic()
+                self._fullscreen_retry_count = 0
+                self._fullscreen_wifi_healed = False
 
     def _on_confirm_phone_switch(self, target_mode: str, *, preferred_address: Optional[str] = None) -> None:
         """User confirmed dual-phone switch: actively disconnect current phone & actively dial target phone."""

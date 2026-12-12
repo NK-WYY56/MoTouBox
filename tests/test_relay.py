@@ -5212,6 +5212,27 @@ class CarPlayUxFlowTests(unittest.TestCase):
             self.assertFalse(ble._lane_clear_sent_for_active)
             self.assertTrue(ble._force_push)
 
+    def test_ble_hci_read_rssi_and_cluster_handshake_refresh(self) -> None:
+        from relay.cluster_ble_navi import KoveBleNaviClient
+        from relay.kove_cluster import KoveClusterServer
+
+        con_out = (
+            "Connections:\n"
+            "\t< LE F4:C1:DC:DB:46:02 handle 64 state 1 lm MASTER\n"
+        )
+        self.assertEqual(KoveBleNaviClient._parse_hcitool_con_handle(con_out, "f4:c1:dc:db:46:02"), 64)
+        cmd_out = (
+            "< HCI Command: ogf 0x05, ocf 0x0005, plen 2\n"
+            "  40 00 \n"
+            "> HCI Event: 0x0e plen 7\n"
+            "  01 05 14 00 40 00 C4 \n"
+        )
+        self.assertEqual(KoveBleNaviClient._parse_hci_read_rssi(cmd_out), -60)
+
+        srv = KoveClusterServer()
+        self.assertFalse(srv.is_heartbeat_connected())
+        self.assertFalse(srv.send_handshake_refresh())
+
 
 if __name__ == "__main__":
     unittest.main()

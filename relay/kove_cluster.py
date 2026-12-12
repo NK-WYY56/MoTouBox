@@ -161,6 +161,9 @@ class KoveClusterServer:
     def is_control_connected(self) -> bool:
         return self._ctrl_client is not None
 
+    def is_heartbeat_connected(self) -> bool:
+        return self._hb_client is not None
+
     def is_video_active(self) -> bool:
         return self._vid_client is not None
 
@@ -278,6 +281,22 @@ class KoveClusterServer:
         try:
             with self._ctrl_write_lock:
                 client.sendall(KoveProtocol.make_navi_start_packet())
+            return True
+        except OSError:
+            return False
+
+    def send_handshake_refresh(self) -> bool:
+        """Re-send full 17818 identification + NAVI ready handshake when cluster ignores initial boot connect."""
+        with self._lock:
+            client = self._ctrl_client
+        if client is None:
+            return False
+        try:
+            with self._ctrl_write_lock:
+                client.sendall(KoveProtocol.make_device_type_packet())
+                client.sendall(KoveProtocol.make_link_info_packet("CarPlay-Bridge"))
+                client.sendall(KoveProtocol.make_navi_start_packet())
+                client.sendall(self._current_navi_info_packet())
             return True
         except OSError:
             return False

@@ -1994,7 +1994,75 @@ class KoveBleNaviClient:
             logger.info("Cluster BLE scan done: seen=%d top=[%s]", len(nearby), top_desc)
 
     @staticmethod
-    def _query_connected_rssi(mac: str) -> Optional[int]:
+    def _parse_hcitool_con_handle(con_output: str, mac: str) -> Optional[int]:
+        target = mac.strip().upper()
+        if not target or not con_output:
+            return None
+        pat = re.compile(rf"\b{re.escape(target)}\b.*?\bhandle\s+(\d+)", re.IGNORECASE)
+        for line in con_output.splitlines():
+            m = pat.search(line)
+            if m:
+                try:
+                    return int(m.group(1))
+                except ValueError:
+                    pass
+        return None
+
+    @staticmethod
+    def _parse_hci_read_rssi(cmd_output: str) -> Optional[int]:
+        if not cmd_output:
+            return None
+        idx = cmd_output.find("HCI Event: 0x0e")
+        if idx < 0:
+            return None
+        tail = cmd_output[idx:].splitlines()[1:]
+        hex_bytes: list[int] = []
+        for ln in tail:
+            s = ln.strip()
+            if not s or s.startswith("<") or s.startswith(">"):
+                break
+            for tok in s.split():
+                if len(tok) == 2:
+                    try:
+                        hex_bytes.append(int(tok, 16))
+                    except ValueError:
+                        pass
+        # Command Complete for Read_RSSI (0x05 0x0005): [num_cmds, op_lo, op_hi, status, h_lo, h_hi, rssi]
+        if len(hex_bytes) >= 7 and hex_bytes[3] == 0:
+            raw = hex_bytes[6]
+            val = raw - 256 if raw >= 128 else raw
+            if -120 <= val <= 20:
+                return val
+        return None
+
+    @classmethod
+    def _query_connected_rssi(cls, mac: str) -> Optional[int]:
+        try:
+            con_res = subprocess.run(
+                ["hcitool", "con"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=1.5,
+            )
+            if con_res.returncode == 0 and con_res.stdout:
+                handle = cls._parse_hcitool_con_handle(con_res.stdout, mac)
+                if handle is not None:
+                    lo = f"{handle & 0xFF:02x}"
+                    hi = f"{(handle >> 8) & 0xFF:02x}"
+                    cmd_res = subprocess.run(
+                        ["hcitool", "cmd", "0x05", "0x0005", lo, hi],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        timeout=1.5,
+                    )
+                    if cmd_res.returncode == 0:
+                        val = cls._parse_hci_read_rssi(cmd_res.stdout)
+                        if val is not None:
+                            return val
+        except Exception:
+            pass
         try:
             res = subprocess.run(
                 ["hcitool", "rssi", mac],
@@ -2012,6 +2080,43 @@ class KoveBleNaviClient:
         except Exception:
             pass
         return None
+
+    @classmethod
+    def _cleanup_stale_le_handle(cls, pbus: Any, device_path: Optional[str], mac: str) -> bool:
+        cleaned = False
+        if pbus is not None and device_path:
+            try:
+                import dbus
+
+                dev_obj = pbus.get_object("org.bluez", device_path)
+                dbus.Interface(dev_obj, "org.bluez.Device1").Disconnect(timeout=2.0)
+                cleaned = True
+            except Exception:
+                pass
+        try:
+            con_res = subprocess.run(
+                ["hcitool", "con"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=1.5,
+            )
+            if con_res.returncode == 0 and con_res.stdout:
+                handle = cls._parse_hcitool_con_handle(con_res.stdout, mac)
+                if handle is not None:
+                    subprocess.run(
+                        ["hcitool", "ledc", str(handle)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=1.5,
+                        check=False,
+                    )
+                    cleaned = True
+        except Exception:
+            pass
+        if cleaned:
+            time.sleep(0.15)
+        return cleaned
 
     @staticmethod
     def _compact_rx_log(raw_json: str, max_len: int = 220) -> str:
@@ -2578,13 +2683,8 @@ class KoveBleNaviClient:
                         # Fast path: when saved_mac is known, try Direct L2CAP ATT immediately (~1-3s)
                         # even if BlueZ still caches Connected=True from a previous process.
                         if saved_mac:
-                            if cached is not None and cached.get("connected") and cached.get("path"):
-                                try:
-                                    dev_obj = pbus.get_object("org.bluez", cached["path"])
-                                    dbus.Interface(dev_obj, "org.bluez.Device1").Disconnect(timeout=2.0)
-                                    time.sleep(0.15)
-                                except Exception:
-                                    pass
+                            if cached is not None and cached.get("connected"):
+                                self._cleanup_stale_le_handle(pbus, cached.get("path"), saved_mac)
                             fast_alias = (
                                 cached["alias"]
                                 if (cached is not None and cached.get("address") == saved_mac)
@@ -2633,6 +2733,7 @@ class KoveBleNaviClient:
                                     saved_mac,
                                     fast_exc,
                                 )
+                                self._cleanup_stale_le_handle(pbus, cached.get("path") if cached else None, saved_mac)
                                 with self._lock:
                                     self._connecting = False
 
