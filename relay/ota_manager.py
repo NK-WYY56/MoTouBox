@@ -147,6 +147,12 @@ class OtaManager:
 
                 # Apply to live install_dir (and dedicated /data partition or OverlayFS lower root)
                 self._copy_tree_into(root, self.install_dir, new_version)
+                try:
+                    import compileall
+
+                    compileall.compile_dir(str(self.install_dir / "relay"), force=True, quiet=2)
+                except Exception:
+                    pass
                 self._persist_ota_state(root, new_version)
                 self._sync_boot_tuning_units(root)
                 # Clear power-loss marker ONLY after all files + persistent mirror are safely synced!

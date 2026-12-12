@@ -1,9 +1,9 @@
 # MoTouBox（摩投盒子）项目进度与待办总览
 
 > **更新日期**：2026-12-12
-> **GitHub 仓库**：`NK-WYY56/motoubox`
+> **GitHub 仓库**：`NK-WYY56/MoTouBox`
 > **当前盒子固件正式版**：`v1.0.31`（`dist/motou-box-v1.0.31.ota.zip`）
-> **最新测试版固件**：`v1.0.32-beta2`（`dist/motou-box-v1.0.32-beta2.ota.zip`，含信号强度显示与 BLE 竞态修复）
+> **最新测试版固件**：`v1.0.32-beta4`（`dist/motou-box-v1.0.32-beta4.ota.zip`，含信号显示、BLE 竞态/残留句柄清理、HCI RSSI、17818 假死自愈、HFP 超时与冷启动优化）
 > **当前实车已跑通基准车型**：凯越 450RR（思骑 TFT 1280×640，固件 `SV=3.0.7 / CV=1`，4 键手把）
 
 ---
@@ -14,7 +14,7 @@
 
 | 模块目录 | 定位 | 当前状态 |
 | :--- | :--- | :--- |
-| `MoTouBox`（原 `SiQiZero3W/`） | **核心产品：MoTouBox 摩投盒子**（Radxa Zero 3W + Linux 独立固件 + Web 控制台 + 离线 OTA） | ✅ `v1.0.31` 正式版跑通；`v1.0.32-beta2` 待实车验收 |
+| `MoTouBox`（原 `SiQiZero3W/`） | **核心产品：MoTouBox 摩投盒子**（Radxa Zero 3W + Linux 独立固件 + Web 控制台 + 离线 OTA） | ✅ `v1.0.31` 正式版跑通；`v1.0.32-beta4` 已部署实机待路试验收 |
 | `hardware/pcb/` | **车规扩展板 PCB**（`MoTouBox_V1.0`：65×30mm 叠层直插，12V→5V + 6 键隔离） | 🟡 Gerber / 嘉立创 BOM+CPL 已生成且 DRC 0 错误，待打板实测 |
 | `MoTouProbeAndroid/` + `MoTouProbeIOS/` + `MoTouProbeTools/` | **摩投适配助手**（跨车型蓝牙/局域网协议采集器 + 自动化分析报告） | ✅ 双端与分析器就绪，已采回 2026 款 450RR/曼岛二尔雅协议包 |
 | `CarPlaySiQiRelay/` + `CarWithinSiQi/` + `release/` | **摩投手机端 App**（备用机/手机直投方案，安卓 APK + iOS IPA） | ✅ 已产出 `v1.1.2-beta3` 双端包 |
@@ -49,9 +49,9 @@
   - 支持扫描/连接/多网络记忆与一键切换（仪表热点 / 家用 Wi-Fi），具备 `boot_wait` 阶段 `wpa_cli` + `dhclient` 后台自愈，解决仪表热点启动慢于盒子的问题。
 - ✅ **移动端网页控制台与离线 OTA 升级**（`relay/web_portal.py` + `relay/ota_manager.py` + `relay/persist.py`）
   - 手机连盒子 5GHz 热点访问 `http://192.168.50.1:8080`，`v1.0.31` 已重构为移动端零溢出排版（2×2 状态总览、iOS 滑块开关、折叠 BLE 调试区与待机 UI 预览、导出诊断日志、离线 `.ota.zip` 校验安装与回滚、断电中断自动回滚）。
-  - `v1.0.32-beta2` 新增 **仪表 Wi-Fi / 手机 5G / 仪表 BLE / 手机蓝牙** 四路实时信号强度展示（`dBm` + 百分比 + 4 格信号条），并修复 BLE 服务热重启 / 晚加密推送失效竞态。
+  - `v1.0.32-beta2 ~ beta4` 新增 **仪表 Wi-Fi / 手机 5G / 仪表 BLE / 手机蓝牙** 四路实时信号强度展示（`dBm` + 百分比 + 4 格信号条），修复 BLE 服务热重启/晚加密竞态、残留 LE 句柄清理与 HCI `Read_RSSI`，新增 `17818` 假死自动重刷握手与 `wlan_bike` 自愈进全屏，并将首次 HFP 超时从 28s 压至 10s、开启 `dnsmasq` `no-ping`/`dhcp-authoritative` 与 OTA 预编译 `.pyc`。
 - ✅ **系统级防断电与自动化测试**
-  - OverlayFS 只读根文件系统 + 持久化回写（`relay/persist.py`），随电门直接断电不损 TF 卡；`tests/test_relay.py` 已覆盖 **50 项单元测试**（macOS 本地 47 通过 + 3 项需 `cryptography` 跳过）。
+  - OverlayFS 只读根文件系统 + 持久化回写（`relay/persist.py`），随电门直接断电不损 TF 卡；`tests/test_relay.py` 已覆盖 **51 项单元测试**（macOS 本地 48 通过 + 3 项需 `cryptography` 跳过）。
 
 ### 2. 技术文档与逆向沉淀
 
@@ -102,8 +102,9 @@
 
 ### P2 · 性能与体验进阶优化
 
-- [ ] **启用 RK3566 硬件编解码（`ffmpeg_rkmpp` / RGA）替代软编 `ffmpeg_x264`**
-  - 目前日志显示实车运行在 `ffmpeg_x264` 软转码；`system/install-rkmpp-ffmpeg.sh` 已准备好，需实车压测硬件缩放补边 + 硬编码的延迟、画质、零花屏稳定性及整机功耗/温升收益。
+- [ ] **启用 RK3566 硬件编解码（`ffmpeg_rkmpp` / RGA）替代软编 `ffmpeg_x264`（需 BSP 内核）**
+  - **实机排查结论（2026-12-12）**：当前盒子运行的 DietPi 主线内核 `6.18.60-current-rockchip64` 仅暴露无状态 V4L2 接口（`/dev/video0~3`：`rockchip-rga` / `rk3328-vpu-dec` / `rkvdec` / `rk3568-vepu-enc`），**无 `/dev/mpp_service` 与 `/dev/rkvdec`**，实测 `ffmpeg` `h264_v4l2m2m` 报错 `Could not find a valid device`，无法使用 `h264_rkmpp` 或 `mpph264enc`。
+  - **当前方案**：主线内核镜像继续使用 `ffmpeg_x264` 软编（74 分钟骑行实测输出 78,734 帧稳定零花屏）或网页端切「H.264 极速直传」；`video_pipeline.py` 与 `system/install-rkmpp-ffmpeg.sh` 已保留自动探测支持，后续如换刷 Rockchip BSP 内核（`5.10`/`6.1-rockchip-vendor`）镜像即可直接启用硬编。
 - [ ] **思骑 BLE 生态信息扩展推送**
   - 利用已拆解出的 `Lc11;` 协议，视需求扩展：CarPlay/CarLife 媒体歌名/歌手同步（`msg_id=27 func="MUSIC"`）、来电显示、读取原车胎压（`func="TIRE"`）等。
 - [ ] **细节与日志洁癖打磨**

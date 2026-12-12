@@ -3482,7 +3482,7 @@ class CarPlayUxFlowTests(unittest.TestCase):
         # 1. OEM HFP-AG bootstrap runs first for disconnected paired iPhones, waiting for inbound iAP2 (server)
         self.assertIn("OEM HFP-AG bootstrap", ce_src)
         self.assertIn("hfp_bootstrapped_at", ce_src)
-        self.assertIn("ConnectProfile(HFP_AG_UUID, timeout=28.0)", ce_src)
+        self.assertIn("ConnectProfile(HFP_AG_UUID, timeout=10.0)", ce_src)
         self.assertIn("inbound iAP2 (server) opened cleanly after HFP bootstrap", ce_src)
         # 2. Recovery restarts bluetooth.service cleanly instead of toggling Adapter1.Powered=False on AIC8800D80
         pc_start = ce_src.index("def _power_cycle_adapter(")
@@ -3947,7 +3947,7 @@ class CarPlayUxFlowTests(unittest.TestCase):
         self.assertTrue(BluetoothIAP2Server._is_already_connected_error("Device already connected"))
         self.assertFalse(BluetoothIAP2Server._is_already_connected_error("Host is down"))
         ce_src = (Path(__file__).resolve().parent.parent / "relay" / "carplay_engine.py").read_text(encoding="utf-8")
-        self.assertIn("ConnectProfile(HFP_AG_UUID, timeout=28.0)", ce_src)
+        self.assertIn("ConnectProfile(HFP_AG_UUID, timeout=10.0)", ce_src)
         self.assertIn("ConnectProfile(IAP2_IPHONE_UUID, timeout=28.0)", ce_src)
         self.assertIn("hfp_skip_next", ce_src)
         self.assertIn("prev_connected", ce_src)
@@ -4424,7 +4424,7 @@ class CarPlayUxFlowTests(unittest.TestCase):
 
         # 7. Verify HFP-AG NoReply / InProgress branch adds hfp_skip_next so it alternates to iAP2
         cp_src = (PROJECT_ROOT / "relay" / "carplay_engine.py").read_text(encoding="utf-8")
-        hfp_idx = cp_src.index('dev.ConnectProfile(HFP_AG_UUID, timeout=28.0)')
+        hfp_idx = cp_src.index('dev.ConnectProfile(HFP_AG_UUID, timeout=10.0)')
         iap2_idx = cp_src.index('dev.ConnectProfile(IAP2_IPHONE_UUID, timeout=28.0)', hfp_idx)
         hfp_block = cp_src[hfp_idx:iap2_idx]
         ip_branch_idx = hfp_block.index('elif self._is_in_progress_error(err_s):')

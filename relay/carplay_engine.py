@@ -5156,7 +5156,7 @@ class BluetoothIAP2Server:
                                         self._dialing_devices.add(path)
                                     try:
                                         dev = dbus.Interface(pbus.get_object("org.bluez", path), "org.bluez.Device1")
-                                        dev.ConnectProfile(HFP_AG_UUID, timeout=28.0)
+                                        dev.ConnectProfile(HFP_AG_UUID, timeout=10.0)
                                         hfp_bootstrapped_at[path] = time.monotonic()
                                         in_progress_since.pop(path, None)
                                         already_conn_counts.pop(path, None)

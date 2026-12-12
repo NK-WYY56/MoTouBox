@@ -4,7 +4,7 @@
 > 基于 **Radxa Zero 3W（RK3566 1GB）+ `MoTouBox_V1.0` 车规扩展板 + 3D 打印外壳**，实车已跑通 **凯越 450RR（思骑 TFT 1280×640，`SV=3.0.7 / CV=1`）**。
 
 - **当前正式版固件**：`v1.0.31`（[motou-box-v1.0.31.ota.zip](dist/motou-box-v1.0.31.ota.zip)）
-- **最新测试版固件**：`v1.0.32-beta3`（[motou-box-v1.0.32-beta3.ota.zip](dist/motou-box-v1.0.32-beta3.ota.zip) —— 新增信号显示 + BLE 竞态/残留句柄清理 + HCI 实时 RSSI + 17818 假死自动重连进全屏）
+- **最新测试版固件**：`v1.0.32-beta4`（[motou-box-v1.0.32-beta4.ota.zip](dist/motou-box-v1.0.32-beta4.ota.zip) —— 新增信号显示、BLE 竞态/残留句柄清理、HCI RSSI、17818 假死自愈、HFP 超时与冷启动优化）
 - **完整项目进度与路线图**：详见 [PROJECT_STATUS_AND_ROADMAP.md](PROJECT_STATUS_AND_ROADMAP.md)
 
 ---
@@ -110,7 +110,8 @@ MoTouBox/
 | **凯越 450RR 2026 款 / 曼岛二代**（尔雅 Erya 协议） | 🟡 适配中 | 已完成实车抓包，协议适配器开发中 |
 | **凯越 450RR 性能版 / 曼岛一代 / 625X**（亿联 / 云摩） | ⚪ 规划中 | 预留预设位，待实车协议采集后适配 |
 
-- **当前固件**：`v1.0.31` 正式版已稳定跑通；`v1.0.32-beta2` 已新增网页端 Wi-Fi/蓝牙信号实时显示并修复 BLE 热重启/晚加密竞态。
+- **当前固件**：`v1.0.31` 正式版已稳定跑通；`v1.0.32-beta4` 已部署实机，包含网页端 Wi-Fi/蓝牙信号显示、BLE 竞态与残留句柄修复、`17818` 假死自愈及冷启动提速。
+- **视频编解码状态**：当前 DietPi 主线内核（`6.18.60-current-rockchip64`）无 Rockchip BSP `/dev/mpp_service` 节点，稳定使用 `ffmpeg_x264`（74 分钟实测 78,734 帧无异常）；若后续换用 BSP 内核镜像，固件已自带 `ffmpeg_rkmpp` / `gstreamer` 自动探测启用。
 - **硬件进度**：`MoTouBox_V1.0` 扩展板（12V→5V + 6 键隔离）已完成嘉立创 Gerber/BOM/CPL 导出（DRC 0 错误），待打板实测与一体化防水外壳设计。
 - 详细进度与待办清单见 [PROJECT_STATUS_AND_ROADMAP.md](PROJECT_STATUS_AND_ROADMAP.md)。
 
