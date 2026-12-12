@@ -1,0 +1,18 @@
+[Unit]
+Description=Attach Radxa Zero 3W AIC8800D80 Bluetooth UART HCI (ttyS1 @ 1500000)
+# Wait for wlan_phone AND hostapd init to settle so AIC8800D80 Wi-Fi COUNTRY_UPDATE never resets BT UART mid-attach
+DefaultDependencies=no
+After=local-fs.target sys-subsystem-net-devices-wlan_phone.device hostapd.service
+Wants=sys-subsystem-net-devices-wlan_phone.device
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=/bin/sleep 0.4
+ExecStart=/usr/bin/hciattach -n -s 1500000 /dev/ttyS1 any 1500000 flow
+ExecStartPost=/bin/sh -c 'for i in $(seq 1 35); do if [ -d /sys/class/bluetooth/hci0 ]; then hciconfig hci0 up >/dev/null 2>&1 || true; mac=$(hciconfig hci0 2>/dev/null | awk "/BD Address:/ {print \$3}"); if [ -n "$mac" ] && [ "$mac" != "00:00:00:00:00:00" ]; then systemctl start --no-block bluetooth.service || true; exit 0; fi; fi; sleep 0.1; done; exit 1'
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

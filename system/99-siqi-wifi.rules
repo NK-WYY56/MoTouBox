@@ -1,0 +1,6 @@
+# Pin dual Wi-Fi interfaces deterministically by bus/chipset on Radxa Zero 3W:
+# - External USB MT7601U dongle (148f:7601) -> wlan_bike (connects to Kove 450RR cluster Wi-Fi)
+# - Onboard SDIO Wi-Fi 6/BT combo -> wlan_phone (5GHz AP for CarPlay / CarLife / CarWith)
+
+SUBSYSTEM=="net", ACTION=="add", ATTRS{idVendor}=="148f", ATTRS{idProduct}=="7601", NAME="wlan_bike"
+SUBSYSTEM=="net", ACTION=="add", KERNELS=="*mmc*", ATTR{type}=="1", NAME="wlan_phone"

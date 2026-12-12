@@ -1,0 +1,26 @@
+Designator,Qty,Value,Footprint,MPN,LCSC Part #,Assembly,Description
+"C1, C2",2,10uF/50V,C_1206,CL31A106KBHNNNE,C13585,JLCPCB SMT (Basic),Buck input ceramic cap 10uF 50V X5R (JLCPCB Basic)
+C3,1,220nF/50V,C_0603,CL10B224KA8NNNC,C21120,JLCPCB SMT (Basic),High-frequency VIN bypass directly across U1 Pin 2 & Pin 1
+C4,1,1uF/50V,C_0603,CL10A105KB8NNNC,C15849,JLCPCB SMT (Basic),LMR33630 internal 5V LDO VCC bypass cap
+"C5, C10, C11, C12, C13, C14, C15, C16, C17",9,100nF/50V,C_0603,CC0603KRX7R9BB104,C14663,JLCPCB SMT (Basic),LMR33630 high-side gate bootstrap cap (BOOT-SW)
+"C6, C7, C8, C9",4,22uF/25V,C_1206,CL31A226KAHNNNE,C12891,JLCPCB SMT (Basic),Buck 5V output ceramic cap 1/4 (JLCPCB Basic)
+D1,1,SS54,D_SMA,"SS54 (40V 5A SMA, MDD)",C22452,JLCPCB SMT (Basic),40V 5A Schottky reverse-polarity & USB-backfeed blocking diode (JLCPCB Basic)
+"D2, D10, D11, D12, D13, D14, D15",7,B5819W,D_SOD-123,B5819W (40V 1A SOD-123),C8598,JLCPCB SMT (Basic),Protects LMR33630 if Zero 3W is bench-powered via USB-C with 12V off
+"D3, D4, D5, D6, D7, D8, D9",7,SMF5.0A,D_SOD-123FL,SMF5.0A (JSMSEMI 5V 200W SOD-123FL),C2857263,JLCPCB SMT (Extended),5V rail overvoltage protection TVS (domestic high-stock)
+F1,1,1.5A/24V PTC,F_1812,SMD1812P150TF/24,C209713,JLCPCB SMT (Extended),1.5A hold / 3A trip 24V resettable PTC fuse
+L1,1,10uH/4A,L_0630_7.0x6.6,CYA0630-10UH (SHOU HAN 10uH 4A/5.5A),C5189958,JLCPCB SMT (Extended),10uH 4A(Irms)/5.5A(Isat) shielded metal-alloy buck power inductor (0630)
+LED1,1,Red_5V,LED_0603,KT-0603R,C2286,JLCPCB SMT (Basic),"5V power indicator LED (Red, JLCPCB Basic)"
+"R1, R3",2,100k,R_0603,0603WAF1003T5E,C25803,JLCPCB SMT (Basic),LMR33630 EN UVLO upper resistor (100k)
+"R12, R13, R14, R15, R16, R17",6,1k,R_0603,0603WAF1001T5E,C21190,JLCPCB SMT (Basic),UP channel RC filter series resistor (1k)
+"R2, R4A",2,20k,R_0603,0603WAF2002T5E,C4184,JLCPCB SMT (Basic),LMR33630 EN UVLO lower resistor (20k -> Ven_on=7.39V)
+"R20, R18",2,330R,R_0603,0603WAF3300T5E,C23138,JLCPCB SMT (Basic),U3 LED drive resistor (330R -> ~6.3mA)
+"R21, R19, R6, R7, R8, R9, R10, R11",8,10k,R_0603,0603WAF1002T5E,C25804,JLCPCB SMT (Basic),Pin 7 boot pull-down prevents false auto-UP trigger
+R4B,1,4.7k,R_0603,0603WAF4701T5E,C23162,JLCPCB SMT (Basic),Feedback lower resistor part B (4.7k 1% -> total 24.7k -> 5.05V)
+R5,1,2.2k,R_0603,0603WAF2201T5E,C4190,JLCPCB SMT (Basic),5V power LED current-limiting resistor (~1.3mA)
+TVS1,1,SMBJ18A,D_SMB,SMBJ18A (18V 600W SMB),C908798,JLCPCB SMT (Extended),Automotive 18V load-dump TVS clamp (clamps <=29.2V << 38V abs max)
+U1,1,LMR33630ADDAR,TI_DDA0008J,LMR33630ADDAR,C841384,JLCPCB SMT (Extended),TI 3.8V-36V (38V max) 3A 400kHz Sync Buck Converter HSOIC-8
+U2,1,CPC1117NTR,SOP-4_P2.54,CPC1117NTR (1-Form-B NC),C150424,JLCPCB SMT (Extended),Fail-safe Normally-Closed PhotoMOS relay for BACK cutoff (compat: AQY412S/LU234)
+U3,1,EL357N(B),SOP-4_P2.54,EL357N(B)(TA)-G,C6649,JLCPCB SMT (Extended),"Auto long-press UP optocoupler (CTR 130-260%, Pin 7 -> pulls UP to GND)"
+J1,1,Conn_2x20_Female_HAT,PinSocket_2x20_P2.54mm_Bottom,2.54mm 2x20P Female Header (H=8.5mm),C50982,Hand-Solder THT,"Radxa Zero 3W 40-Pin mating female socket (insert from BOTTOM, solder from TOP)"
+J2,1,XH2.54-2P-RA (12V_IN),JST_XH_S2B-XH-A,S2B-XH-A-1(LF)(SN),C163035,Hand-Solder THT,"Motorcycle ACC +12V Input (Pin 1=+12V, Pin 2=GND)"
+J3,1,PH2.0-8P-RA (KEYS),JST_PH_S8B-PH-K-S,S8B-PH-K-S(LF)(SN),C157915,Hand-Solder THT,Universal Bike Handlebar Harness Socket (1:UP 2:DN 3:OK 4:BK_HB 5:BK_CL 6:L 7:R 8:GND)

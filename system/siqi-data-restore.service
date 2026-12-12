@@ -1,0 +1,14 @@
+[Unit]
+Description=Motou Box Restore Persistent /data Overlay State
+DefaultDependencies=no
+After=local-fs.target
+Before=networking.service wpa_supplicant.service hostapd.service bluetooth.service siqi-relay.service
+ConditionPathIsMountPoint=/data
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ -d /data/persist ]; then cp -a /data/persist/. /; fi'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=local-fs.target

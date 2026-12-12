@@ -1,0 +1,19 @@
+[Unit]
+Description=SiQi Kove 450RR Wireless CarPlay / CarLife & Handlebar Relay
+# Bind 0.0.0.0 early right after D-Bus; never stall behind wlan_bike DHCP (network-online.target)
+After=local-fs.target dbus.service
+Wants=siqi-bt-hci.service hostapd.service dnsmasq.service avahi-daemon.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/siqi-relay
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 -m relay.main --gpio-chip /dev/gpiochip3
+# Fail-Safe guarantee: even if killed or crashed, ensure both PhotoMOS (line 10) and SIM_TRIGGER (line 20) drop to 0
+ExecStopPost=-/usr/bin/gpioset --mode=exit gpiochip3 10=0 20=0
+Restart=always
+RestartSec=2
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

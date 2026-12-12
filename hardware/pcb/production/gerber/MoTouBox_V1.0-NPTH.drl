@@ -1,0 +1,16 @@
+M48
+; MoTouBox_V1.0 Non-Plated Mounting Holes (M2.5)
+; FORMAT={-:-/ absolute / metric / decimal}
+FMAT,2
+METRIC,TZ
+T1C2.850
+%
+G90
+G05
+T1
+X3.5500Y26.4500
+X61.4000Y26.4500
+X3.5500Y3.6000
+X61.4000Y3.6000
+T0
+M30

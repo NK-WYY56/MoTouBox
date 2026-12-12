@@ -1,0 +1,11 @@
+[Unit]
+Description=SiQi Zero 3W Low-Power Hardware Tuning
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/siqi-power-tune.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
