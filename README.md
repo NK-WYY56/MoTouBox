@@ -57,7 +57,6 @@ MoTouBox/
 │   └── persist.py                    # OverlayFS 下蓝牙配对与配置持久化
 ├── system/                           # Debian / DietPi 系统服务、udev、hostapd、OverlayFS 脚本
 ├── hardware/pcb/                     # MoTouBox_V1.0 车规扩展板 KiCad 工程与嘉立创生产包
-├── buck_enclosure/                   # 12V→5V 降压盒 3D 打印模型 (STL / 3MF / 参数脚本)
 ├── docs/                             # 接线图、刷机指南与思骑协议逆向手册
 │   ├── 01_WIRING_AND_PINOUT.md       # 40-Pin 定义、原理图与接线说明
 │   ├── 02_SETUP_AND_FLASHING.md      # 镜像刷写、部署与 OverlayFS 锁定

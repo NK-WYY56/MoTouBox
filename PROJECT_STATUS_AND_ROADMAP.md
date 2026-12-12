@@ -16,7 +16,6 @@
 | :--- | :--- | :--- |
 | `MoTouBox`（原 `SiQiZero3W/`） | **核心产品：MoTouBox 摩投盒子**（Radxa Zero 3W + Linux 独立固件 + Web 控制台 + 离线 OTA） | ✅ `v1.0.31` 正式版跑通；`v1.0.32-beta2` 待实车验收 |
 | `hardware/pcb/` | **车规扩展板 PCB**（`MoTouBox_V1.0`：65×30mm 叠层直插，12V→5V + 6 键隔离） | 🟡 Gerber / 嘉立创 BOM+CPL 已生成且 DRC 0 错误，待打板实测 |
-| `buck_enclosure/` | **3D 打印外壳**（v2 无螺丝 PETG 降压盒，STL / 3MF / 参数脚本） | 🟡 独立降压盒已完成；整机一体防水盒待设计 |
 | `MoTouProbeAndroid/` + `MoTouProbeIOS/` + `MoTouProbeTools/` | **摩投适配助手**（跨车型蓝牙/局域网协议采集器 + 自动化分析报告） | ✅ 双端与分析器就绪，已采回 2026 款 450RR/曼岛二尔雅协议包 |
 | `CarPlaySiQiRelay/` + `CarWithinSiQi/` + `release/` | **摩投手机端 App**（备用机/手机直投方案，安卓 APK + iOS IPA） | ✅ 已产出 `v1.1.2-beta3` 双端包 |
 
@@ -62,9 +61,8 @@
 
 ### 3. 硬件 PCB、3D 外壳与跨车型采集工具
 
-- ✅ **`MoTouBox_V1.0` 扩展板 PCB 设计完成**（`SiQiZero3W/hardware/pcb/`）
+- ✅ **`MoTouBox_V1.0` 扩展板 PCB 设计完成**（`hardware/pcb/`）
   - `65.00 × 30.00 mm` 与 Radxa Zero 3W 1:1 同尺寸叠层扣插；TI `LMR33630ADDAR`（12V→5.05V/3A，防反接 + TVS 抛负载 + 欠压锁 + USB 防倒灌）；`CPC1117NTR` + `EL357N` + 6 路防倒灌 ESD 保护；`XH2.54-2P` 供电座 + `PH2.0-8P` 跨车型可插拔母座；全 61 颗贴片单面顶层放置，已导出嘉立创 Gerber / BOM / CPL 并通过独立 DRC（0 错误）。
-- ✅ **独立 12V→5V 降压模块 3D 外壳 v2**（`buck_enclosure/`）：免支撑、燕尾槽防断卡扣、无需拆焊线即可装入。
 - ✅ **摩投适配助手 & 尔雅新车型初探**（`MoTouProbeTools/` + `release/probe/`）：双端采集 App 与自动分析器上线，已实车采集并确认 **凯越 450RR 2026 款 / 2026 款曼岛二代**（原厂「凯越机车」`com.kove.motor`）使用 **尔雅（Erya）协议**（`192.168.1.1` / TCP `11111/11112/11113` / `800×480` / Magic `45 59` / BLE `KY_xxxxxx_BLE`）。
 
 ---
@@ -82,7 +80,7 @@
   - 嘉立创下单打板 + 单面经济型 SMT，核对 3D 预览中 `U1 / U2 / U3 / D1 / TVS1 / D2~D15 / LED1` 极性方向。
   - 手焊 `J1 (2×20P 背面排母)`、`J2 (XH2.54-2P)`、`J3 (PH2.0-8P)`，按 `hardware/pcb/README.md` 完成短路排查、`BACK` 失效安全电阻测试（`<=16Ω`）、12V 空载 `5.05V` 输出与三项 GPIO 自检，随后涂三防漆装车路试。
 - [ ] **整机一体化 3D 防水外壳设计**
-  - 目前 `buck_enclosure/` 仅覆盖单独的 12V→5V 降压小板；需针对 **Radxa Zero 3W + `MoTouBox_V1.0` 叠层 + 迷你 MT7601U USB 网卡 + XH2.54/PH2.0 出线口** 设计车头防水/防震/散热一体外壳（兼顾左侧 5GHz 天线区无遮挡及拆装便利性）。
+  - 需针对 **Radxa Zero 3W + `MoTouBox_V1.0` 叠层（板载 12V→5V 降压）+ 迷你 MT7601U USB 网卡 + XH2.54/PH2.0 出线口** 设计车头防水/防震/散热一体外壳（兼顾左侧 5GHz 天线区无遮挡及拆装便利性）。
 - [ ] **`v1.0.31` 实车长途与边界回归测试**
   - 验证复杂路况导航（连续转弯、环岛多出口、掉头、到达目的地清除）在原车仪表与全屏 CarPlay 切换时的长期稳定性。
   - 完整实车回归 Android（vivo X300 / Jovi InCar / CarLife）与 iPhone 双机切换、头盔耳机语音助手链路。
@@ -130,7 +128,6 @@
 - **最新正式版盒子固件**：`SiQiZero3W/dist/motou-box-v1.0.31.ota.zip`（202 KB，已校验 `VERSION=1.0.31` 及全 31 文件 SHA-256）
 - **固件核心源码**：`SiQiZero3W/relay/`（17 个模块，打包脚本 `SiQiZero3W/tools/build_ota.py`，测试套件 `SiQiZero3W/tests/test_relay.py`）
 - **思骑协议完整逆向手册**：`SiQiZero3W/docs/03_THINKERRIDE_PROTOCOL_GUIDE.md`
-- **PCB 生产包（可直接发嘉立创）**：`SiQiZero3W/hardware/pcb/production/`（`MoTouBox_V1.0_Gerber.zip`、`BOM_JLCPCB.csv`、`CPL_JLCPCB.csv`）
-- **降压盒 3D 打印文件**：`buck_enclosure/buck_enclosure_print_plate.3mf`
+- **PCB 生产包（可直接发嘉立创）**：`hardware/pcb/production/`（`MoTouBox_V1.0_Gerber.zip`、`BOM_JLCPCB.csv`、`CPL_JLCPCB.csv`）
 - **摩投手机端最新测试包**：`release/beta/motou双端-v1.1.2-beta3.zip`
 - **摩投适配助手与尔雅采集报告**：`release/probe/`、`MoTouProbeTools/motou-capture-凯越-450rr-20261207_133901_report.md`
