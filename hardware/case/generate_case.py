@@ -44,7 +44,7 @@ HOLES = [(hx, ky_to_y3d(hy)) for hx, hy in HOLES_KICAD]
 
 # Ultra-compact enclosure parameters
 XY_CLEAR = 0.45       # clearance around PCB per side
-WALL = 1.80           # side wall thickness
+WALL = 2.00           # side wall thickness (allows 1.3mm blind pocket for micro-HDMI while staying 0.7mm sealed!)
 FLOOR = 1.60          # bottom floor thickness
 LID_T = 1.60          # top lid thickness
 LIP_H = 3.20          # inner alignment lip height for snap-fit
@@ -116,8 +116,11 @@ def build_base() -> m3d.Manifold:
         base = base + cyl(cx, cy, 1.10, FLOOR + STANDOFF_H, FLOOR + STANDOFF_H + 1.30)
 
     # 4. FRONT WALL (Y = 0, facing viewer in Bambu Studio!)
-    # 4a. Dual USB-C window (Zero 3W, Right side): board X = 35.0..60.4, Z = 5.2..10.8 (micro-HDMI sealed!)
+    # 4a. Dual USB-C window (Zero 3W, Right side): board X = 35.0..60.4, Z = 5.2..10.8
     base = base - box(OX + 35.0, OX + 60.4, -1.5, WALL + 1.5, 5.2, 10.8)
+    # 4a-2. micro-HDMI BLIND inner pocket (Zero 3W, Left side): board X = 8.5..16.5, Z = 5.2..9.8
+    #       Recessed 1.3mm into the 2.0mm front wall (1.75mm past PCB edge) while keeping 0.7mm outer wall sealed!
+    base = base - box(OX + 8.5, OX + 16.5, 0.70, WALL + 1.5, 5.2, 9.8)
     # 4b. J3 PH2.0-8P white key socket (MoTouBox, Left side): board X = 7.2..26.8, Z = 18.0..BASE_H+1
     base = base - box(OX + 7.2, OX + 26.8, -1.5, WALL + 1.5, 18.0, BASE_H + 1.0)
     # 4c. J2 12V wire/plug slot (MoTouBox, Right side): board X = 49.4..57.6, Z = 18.2..BASE_H+1
