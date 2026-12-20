@@ -107,6 +107,10 @@ class KoveClusterServer:
 
         self._ctrl_client: Optional[socket.socket] = None
         self._ctrl_write_lock = threading.Lock()
+        self._ctrl_connected_mono: float = 0.0
+        self._ctrl_rx_packets: int = 0
+        self._ctrl_rx_bytes: int = 0
+        self._ctrl_rx_keepalive: bool = False
         self._hb_client: Optional[socket.socket] = None
         self._vid_client: Optional[socket.socket] = None
 
@@ -160,6 +164,16 @@ class KoveClusterServer:
 
     def is_control_connected(self) -> bool:
         return self._ctrl_client is not None
+
+    def control_connected_age_s(self) -> float:
+        with self._lock:
+            if self._ctrl_client is None or self._ctrl_connected_mono <= 0.0:
+                return 0.0
+            return max(0.0, time.monotonic() - self._ctrl_connected_mono)
+
+    def has_ctrl_keepalive_ack(self) -> bool:
+        with self._lock:
+            return bool(self._ctrl_rx_keepalive)
 
     def is_heartbeat_connected(self) -> bool:
         return self._hb_client is not None
@@ -402,6 +416,10 @@ class KoveClusterServer:
     def get_navi_status(self) -> dict[str, Any]:
         with self._navi_lock:
             st = dict(self._navi_state) if self._navi_state is not None else None
+        with self._lock:
+            rx_pkts = self._ctrl_rx_packets
+            rx_bytes = self._ctrl_rx_bytes
+            hb_ok = self._hb_client is not None
         if st is None:
             return {
                 "active": False,
@@ -412,8 +430,14 @@ class KoveClusterServer:
                 "remain_time": 1800,
                 "next_road": "Apple CarPlay",
                 "cluster_control": self.is_control_connected(),
+                "hb_connected": hb_ok,
+                "ctrl_rx_packets": rx_pkts,
+                "ctrl_rx_bytes": rx_bytes,
             }
         st["cluster_control"] = self.is_control_connected()
+        st["hb_connected"] = hb_ok
+        st["ctrl_rx_packets"] = rx_pkts
+        st["ctrl_rx_bytes"] = rx_bytes
         return st
 
     @staticmethod
@@ -466,22 +490,33 @@ class KoveClusterServer:
             with self._lock:
                 prev = self._ctrl_client
                 self._ctrl_client = client
+                self._ctrl_connected_mono = time.monotonic()
+                self._ctrl_rx_packets = 0
+                self._ctrl_rx_bytes = 0
+                self._ctrl_rx_keepalive = False
             if prev is not None and prev is not client:
                 self._close_quietly(prev)
             logger.info(">>> Bike connected on control %d from %s", self.control_port, addr[0])
+            # Send initial 17818 handshake BEFORE notifying listeners (so SIM_TRIGGER never beats handshake)
+            handshake_sent = threading.Event()
+            threading.Thread(
+                target=self._handle_ctrl_client,
+                args=(client, handshake_sent),
+                name="KoveCtrlClient",
+                daemon=True,
+            ).start()
+            handshake_sent.wait(0.5)
             if self.on_cluster_connected:
                 try:
                     self.on_cluster_connected(addr[0])
                 except Exception:
                     logger.exception("on_cluster_connected failed")
-            threading.Thread(
-                target=self._handle_ctrl_client,
-                args=(client,),
-                name="KoveCtrlClient",
-                daemon=True,
-            ).start()
 
-    def _handle_ctrl_client(self, client: socket.socket) -> None:
+    def _handle_ctrl_client(
+        self,
+        client: socket.socket,
+        handshake_sent: Optional[threading.Event] = None,
+    ) -> None:
         stop_evt = threading.Event()
 
         def keepalive_loop() -> None:
@@ -489,16 +524,25 @@ class KoveClusterServer:
             navi_start = KoveProtocol.make_navi_start_packet()
             count = 0
             try:
+                # Initial handshake just sent inside_naviinfo + 03 01; wait one interval before first keepalive tick
                 while self._running and not stop_evt.is_set() and self._ctrl_client is client:
+                    if stop_evt.wait(self.config.control_keepalive_interval_s):
+                        break
+                    if not (self._running and not stop_evt.is_set() and self._ctrl_client is client):
+                        break
                     navi_info = self._current_navi_info_packet()
+                    with self._lock:
+                        rx_zero = (self._ctrl_rx_packets == 0)
+                    need_id_refresh = rx_zero and (not self.is_video_active()) and (count % 3 == 0)
                     with self._ctrl_write_lock:
+                        if need_id_refresh:
+                            client.sendall(KoveProtocol.make_device_type_packet())
+                            client.sendall(KoveProtocol.make_link_info_packet("CarPlay-Bridge"))
                         client.sendall(hb)
                         client.sendall(navi_info)
                         count += 1
-                        if count % 2 == 0:
+                        if need_id_refresh or (count % 2 == 0):
                             client.sendall(navi_start)
-                    if stop_evt.wait(self.config.control_keepalive_interval_s):
-                        break
             except OSError:
                 self._close_quietly(client)
 
@@ -511,6 +555,8 @@ class KoveClusterServer:
                 client.sendall(KoveProtocol.make_firmware_request_packet())
                 client.sendall(KoveProtocol.make_navi_start_packet())
                 client.sendall(self._current_navi_info_packet())
+            if handshake_sent is not None:
+                handshake_sent.set()
 
             ka = threading.Thread(target=keepalive_loop, name="KoveCtrlKeepalive", daemon=True)
             ka.start()
@@ -519,7 +565,22 @@ class KoveClusterServer:
                 data = client.recv(2048)
                 if not data:
                     break
+                with self._lock:
+                    self._ctrl_rx_packets += 1
+                    self._ctrl_rx_bytes += len(data)
+                    if b"\x02\x01\x00\x00\x00\x00" in data:
+                        self._ctrl_rx_keepalive = True
+                    rx_num = self._ctrl_rx_packets
                 text = data.decode("utf-8", errors="ignore")
+                if rx_num <= 2:
+                    preview = "".join(ch if 32 <= ord(ch) < 127 else "." for ch in text[:100])
+                    logger.info(
+                        "Cluster 17818 RX #%d (%dB): hex=%s text=%r",
+                        rx_num,
+                        len(data),
+                        data[:24].hex(),
+                        preview,
+                    )
                 if "NAVI" in text or "get_" in text or "status" in text:
                     with self._ctrl_write_lock:
                         client.sendall(KoveProtocol.make_navi_start_packet())
@@ -527,13 +588,25 @@ class KoveClusterServer:
         except OSError:
             pass
         finally:
+            if handshake_sent is not None:
+                handshake_sent.set()
             stop_evt.set()
             self._close_quietly(client)
             lost_active = False
             with self._lock:
+                rx_pkts = self._ctrl_rx_packets
+                rx_bytes = self._ctrl_rx_bytes
                 if self._ctrl_client is client:
                     self._ctrl_client = None
+                    self._ctrl_connected_mono = 0.0
                     lost_active = True
+            if lost_active:
+                logger.info(
+                    "<<< Bike disconnected from control %d (rx_pkts=%d, rx_bytes=%d)",
+                    self.control_port,
+                    rx_pkts,
+                    rx_bytes,
+                )
             if lost_active and self.on_cluster_disconnected:
                 try:
                     self.on_cluster_disconnected()
@@ -544,7 +617,7 @@ class KoveClusterServer:
         srv = self._srv_hb
         while self._running and srv is not None:
             try:
-                client, _ = srv.accept()
+                client, addr = srv.accept()
             except OSError:
                 break
             try:
@@ -558,6 +631,7 @@ class KoveClusterServer:
                 self._hb_client = client
             if prev is not None and prev is not client:
                 self._close_quietly(prev)
+            logger.info(">>> Bike connected on heartbeat %d from %s", self.heartbeat_port, addr[0])
             threading.Thread(
                 target=self._handle_hb_client,
                 args=(client,),

@@ -14,22 +14,25 @@ TARGET_DIR="/opt/siqi-relay"
 
 echo "[1/7] Installing system packages..."
 apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y \
+DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y \
   python3 python3-libgpiod gpiod \
   python3-cryptography python3-dbus python3-gi gir1.2-glib-2.0 \
   python3-pil fonts-wqy-microhei \
-  hostapd dnsmasq avahi-daemon \
+  hostapd dnsmasq avahi-daemon ifupdown \
   iw bluez ffmpeg
 
-# Try installing Rockchip GStreamer MPP/RGA plugins if present in Radxa apt repo (optional if using ffmpeg rkmpp)
-DEBIAN_FRONTEND=noninteractive apt-get install -y \
-  gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-rockchip1 \
-  2>/dev/null || echo "[warn] gstreamer1.0-rockchip1 not in apt cache; FFmpeg/GStreamer fallback will auto-select"
+# Install standard GStreamer tools/plugins first so a missing Rockchip package never skips them
+DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y \
+  gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+# Try installing Rockchip GStreamer MPP/RGA plugin separately (optional if using ffmpeg rkmpp)
+DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l apt-get install -y gstreamer1.0-rockchip1 \
+  || echo "[warn] gstreamer1.0-rockchip1 install failed or not in apt cache; verify with: gst-inspect-1.0 mpph264enc"
 
-echo "[2/7] Deploying relay codebase to $TARGET_DIR..."
+echo "[2/7] Deploying relay and system files to $TARGET_DIR..."
 mkdir -p "$TARGET_DIR" /var/lib/siqi
-rm -rf "$TARGET_DIR/relay"
+rm -rf "$TARGET_DIR/relay" "$TARGET_DIR/system"
 cp -r "$REPO_ROOT/relay" "$TARGET_DIR/relay"
+cp -r "$REPO_ROOT/system" "$TARGET_DIR/system"
 
 echo "[3/7] Installing udev dual-WiFi naming rules..."
 install -m 0644 "$SCRIPT_DIR/99-siqi-wifi.rules" /etc/udev/rules.d/99-siqi-wifi.rules
@@ -43,18 +46,25 @@ if [[ -f /etc/default/hostapd ]]; then
   sed -i 's|^#\?DAEMON_CONF=.*|DAEMON_CONF="/etc/hostapd/hostapd-siqi.conf"|' /etc/default/hostapd
 fi
 
-# Prevent NetworkManager from taking over wlan_phone (hostapd owns it)
+# Prevent NetworkManager from taking over wlan_phone (hostapd) or wlan_bike (wpa_supplicant/ifupdown)
 mkdir -p /etc/NetworkManager/conf.d
 cat > /etc/NetworkManager/conf.d/99-siqi-unmanaged.conf <<'EOF'
 [keyfile]
-unmanaged-devices=interface-name:wlan_phone
+unmanaged-devices=interface-name:wlan_phone;interface-name:wlan_bike
 EOF
 
+mkdir -p /etc/network/interfaces.d
 cat > /etc/network/interfaces.d/siqi-ap <<'EOF'
 allow-hotplug wlan_phone
 iface wlan_phone inet static
     address 192.168.50.1
     netmask 255.255.255.0
+EOF
+
+cat > /etc/network/interfaces.d/siqi-bike <<'EOF'
+allow-hotplug wlan_bike
+iface wlan_bike inet dhcp
+    wpa-conf /etc/wpa_supplicant/wpa_supplicant.conf
 EOF
 
 echo "[5/7] Deploying low-power tuning script and systemd services..."
@@ -83,12 +93,22 @@ EOF
 echo "[7/7] Enabling services..."
 systemctl daemon-reload
 systemctl unmask hostapd || true
-systemctl enable siqi-power-tune.service siqi-bt-hci.service bluetooth.service hostapd dnsmasq avahi-daemon siqi-relay.service
+if [[ -f /lib/systemd/system/rsetup-aic8800-reset@.service ]]; then
+  echo "[info] Detected Radxa rsetup-aic8800-reset@ / rsetup-hciattach@ttyS1; masking siqi-bt-hci.service to avoid /dev/ttyS1 conflict"
+  sed -i 's/siqi-bt-hci.service //' /etc/systemd/system/siqi-relay.service
+  systemctl disable --now siqi-bt-hci.service 2>/dev/null || true
+  rm -f /etc/systemd/system/siqi-bt-hci.service
+  systemctl mask siqi-bt-hci.service
+  systemctl daemon-reload
+  systemctl enable bluetooth.service hostapd dnsmasq avahi-daemon siqi-power-tune.service siqi-relay.service
+else
+  systemctl enable siqi-power-tune.service siqi-bt-hci.service bluetooth.service hostapd dnsmasq avahi-daemon siqi-relay.service
+fi
 
 echo ""
 echo "=== Setup complete! ==="
 echo "Next:"
 echo "  1. Plug in MT7601U USB Wi-Fi dongle and reboot so udev assigns wlan_bike & wlan_phone."
 echo "  2. Connect wlan_bike to your Kove 450RR cluster Wi-Fi once with nmcli."
-echo "  3. Bench test GPIO with: sudo python3 /opt/siqi-relay/relay/main.py --test-gpio"
+echo "  3. Bench test GPIO with: cd /opt/siqi-relay && sudo python3 -m relay.main --test-gpio"
 echo "  4. Once tested, run: sudo bash $SCRIPT_DIR/enable_readonly_overlay.sh && sudo reboot"

@@ -16,8 +16,10 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -423,6 +425,20 @@ _HTML_PAGE = """<!DOCTYPE html>
           <span class="sig-txt">--</span>
         </div>
       </div>
+      <div class="sig-item" id="sigSysCpu">
+        <span class="sig-label">CPU 占用</span>
+        <div class="sig-val">
+          <span class="sig-bars"><i></i><i></i><i></i><i></i></span>
+          <span class="sig-txt">--</span>
+        </div>
+      </div>
+      <div class="sig-item" id="sigSysTemp">
+        <span class="sig-label">芯片温度</span>
+        <div class="sig-val">
+          <span class="sig-bars"><i></i><i></i><i></i><i></i></span>
+          <span class="sig-txt">--</span>
+        </div>
+      </div>
     </div>
   </div>
 
@@ -541,22 +557,49 @@ _HTML_PAGE = """<!DOCTYPE html>
     <div class="field-row">
       <label for="bike_profile">车型与仪表预设</label>
       <select id="bike_profile" onchange="onBikeProfileChange()">
-        <option value="kove_450rr">凯越 450RR · 思骑仪表（4键 / 避让档位浮窗）</option>
-        <option value="kove_450rr_perf">凯越 450RR 性能版 · 亿联仪表（无浮窗）</option>
-        <option value="kove_450rr_iom1">凯越 450RR 曼岛版一代 · 亿联仪表（无浮窗）</option>
-        <option value="kove_450rr_iom2">凯越 450RR 曼岛版二代 · 亿联仪表（无浮窗）</option>
-        <option value="kove_625x">凯越 625X · 云摩仪表（OTA 扩展）</option>
-        <option value="generic_6key">通用思骑仪表（6键 / 无浮窗）</option>
+        <option value="kove_450rr">凯越450RR 思骑仪表</option>
+        <option value="kove_450rr_perf">凯越450RR 性能版 亿连仪表（默认黑边 65/65）</option>
+        <option value="kove_450rr_iom1">凯越450RR 曼岛一代 亿连仪表</option>
+        <option value="kove_450rr_kove">凯越450RR 凯越机车</option>
       </select>
     </div>
     <div class="field-row">
       <label for="cluster_protocol">仪表输出协议</label>
-      <select id="cluster_protocol">
-        <option value="thinkerride">思骑协议（450RR 思骑版已就绪）</option>
-        <option value="easyconn">亿联协议（性能版 / 曼岛版）</option>
-        <option value="yunmo">云摩协议（625X 扩展预留）</option>
-        <option value="erya">二丫协议（扩展预留）</option>
+      <select id="cluster_protocol" onchange="onClusterProtocolChange()">
+        <option value="thinkerride">凯越450RR 思骑仪表</option>
+        <option value="easyconn">亿联仪表（性能版 / 曼岛一代）</option>
+        <option value="erya">凯越450RR 凯越机车（尔雅协议待适配）</option>
       </select>
+    </div>
+    <div class="field-row" id="easyconnBorderRow" style="display:none;">
+      <div class="field-row-hd">
+        <div>
+          <label>亿联上下黑边调整 (px)</label>
+          <div class="wifi-meta" id="easyconnBorderMeta" style="margin-top:2px;">有效画面：1280×510</div>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          <button type="button" class="btn btn-sec btn-sm" onclick="setBorderPreset(65,65)">65/65</button>
+          <button type="button" class="btn btn-sec btn-sm" onclick="setBorderPreset(0,0)">0/0</button>
+        </div>
+      </div>
+      <div class="form-grid-3" style="grid-template-columns:1fr 1fr;gap:8px;margin-top:6px;">
+        <div class="mini-field">
+          <label for="border_top">顶部黑边 px</label>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <button type="button" class="btn btn-sec btn-sm" style="padding:6px 8px;" onclick="adjustBorder('top',-5)">-5</button>
+            <input type="number" id="border_top" min="0" max="200" step="1" style="flex:1;min-width:0;text-align:center;" oninput="onBorderInput()" />
+            <button type="button" class="btn btn-sec btn-sm" style="padding:6px 8px;" onclick="adjustBorder('top',5)">+5</button>
+          </div>
+        </div>
+        <div class="mini-field">
+          <label for="border_bottom">底部黑边 px</label>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <button type="button" class="btn btn-sec btn-sm" style="padding:6px 8px;" onclick="adjustBorder('bottom',-5)">-5</button>
+            <input type="number" id="border_bottom" min="0" max="200" step="1" style="flex:1;min-width:0;text-align:center;" oninput="onBorderInput()" />
+            <button type="button" class="btn btn-sec btn-sm" style="padding:6px 8px;" onclick="adjustBorder('bottom',5)">+5</button>
+          </div>
+        </div>
+      </div>
     </div>
     <div class="field-row">
       <label for="night_mode">地图深色模式</label>
@@ -609,11 +652,11 @@ _HTML_PAGE = """<!DOCTYPE html>
           </div>
           <div class="mini-field">
             <label for="viewport_top">视口 Top</label>
-            <input type="number" id="viewport_top" min="0" max="200" />
+            <input type="number" id="viewport_top" min="0" max="200" oninput="syncBordersFromViewport()" />
           </div>
           <div class="mini-field">
             <label for="viewport_height">视口 Height</label>
-            <input type="number" id="viewport_height" min="300" max="640" />
+            <input type="number" id="viewport_height" min="240" max="640" oninput="syncBordersFromViewport()" />
           </div>
         </div>
 
@@ -678,18 +721,73 @@ _HTML_PAGE = """<!DOCTYPE html>
 <script>
 const BIKE_PRESETS = {
   kove_450rr:      { cluster_protocol:'thinkerride', viewport_top:78, viewport_height:484 },
-  kove_450rr_perf: { cluster_protocol:'easyconn',    viewport_top:0,  viewport_height:640 },
+  kove_450rr_perf: { cluster_protocol:'easyconn',    viewport_top:65, viewport_height:510 },
   kove_450rr_iom1: { cluster_protocol:'easyconn',    viewport_top:0,  viewport_height:640 },
-  kove_450rr_iom2: { cluster_protocol:'easyconn',    viewport_top:0,  viewport_height:640 },
-  kove_625x:       { cluster_protocol:'yunmo',       viewport_top:0,  viewport_height:640 },
-  generic_6key:    { cluster_protocol:'thinkerride', viewport_top:78, viewport_height:484 }
+  kove_450rr_kove: { cluster_protocol:'erya',        viewport_top:0,  viewport_height:640 }
 };
+function clampBorderPair(top, bottom) {
+  let t = Math.max(0, Math.min(200, Math.round(Number(top) || 0)));
+  let b = Math.max(0, Math.min(200, Math.round(Number(bottom) || 0)));
+  if (t + b > 400) b = 400 - t;
+  return { top: t, bottom: b, height: 640 - t - b };
+}
+function updateBorderMeta(top, bottom, height) {
+  const meta = document.getElementById('easyconnBorderMeta');
+  if (!meta) return;
+  const pt = (top === 0 && bottom === 0) ? 0 : Math.floor(top / 2) * 2;
+  const pb = (top === 0 && bottom === 0) ? 0 : Math.floor(bottom / 2) * 2;
+  const eh = 640 - pt - pb;
+  meta.textContent = (pt !== top || pb !== bottom)
+    ? ('有效画面：1280×' + height + '（编码对齐 ' + pt + '/' + pb + 'px → ' + eh + '）')
+    : ('有效画面：1280×' + height + '（上下黑边 ' + top + '/' + bottom + 'px）');
+}
+function onClusterProtocolChange() {
+  const row = document.getElementById('easyconnBorderRow');
+  const proto = document.getElementById('cluster_protocol').value;
+  if (row) row.style.display = (proto === 'easyconn') ? '' : 'none';
+  syncBordersFromViewport();
+}
+function syncBordersFromViewport() {
+  const topEl = document.getElementById('viewport_top');
+  const hEl = document.getElementById('viewport_height');
+  const btEl = document.getElementById('border_top');
+  const bbEl = document.getElementById('border_bottom');
+  if (!topEl || !hEl) return;
+  const top = Math.max(0, Math.min(200, Math.round(Number(topEl.value) || 0)));
+  const h = Math.max(240, Math.min(640 - top, Math.round(Number(hEl.value) || 640)));
+  const bot = Math.max(0, 640 - top - h);
+  if (btEl && document.activeElement !== btEl) btEl.value = top;
+  if (bbEl && document.activeElement !== bbEl) bbEl.value = bot;
+  updateBorderMeta(top, bot, h);
+}
+function applyBorders(top, bottom) {
+  const p = clampBorderPair(top, bottom);
+  document.getElementById('border_top').value = p.top;
+  document.getElementById('border_bottom').value = p.bottom;
+  document.getElementById('viewport_top').value = p.top;
+  document.getElementById('viewport_height').value = p.height;
+  updateBorderMeta(p.top, p.bottom, p.height);
+}
+function onBorderInput() {
+  applyBorders(document.getElementById('border_top').value, document.getElementById('border_bottom').value);
+}
+function adjustBorder(which, delta) {
+  const t = Number(document.getElementById('border_top').value) || 0;
+  const b = Number(document.getElementById('border_bottom').value) || 0;
+  if (which === 'top') applyBorders(t + delta, b);
+  else applyBorders(t, b + delta);
+}
+function setBorderPreset(top, bottom) {
+  applyBorders(top, bottom);
+  toast('已填入上下黑边 ' + top + '/' + bottom + 'px，点击「保存设置」生效');
+}
 function onBikeProfileChange() {
   const p = BIKE_PRESETS[document.getElementById('bike_profile').value];
   if (!p) return;
   document.getElementById('cluster_protocol').value = p.cluster_protocol;
   document.getElementById('viewport_top').value = p.viewport_top;
   document.getElementById('viewport_height').value = p.viewport_height;
+  onClusterProtocolChange();
 }
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -758,8 +856,10 @@ function dbmToCls(dbm) {
 function updateSignalStrip() {
   const w = window._lastWifiStatus || {};
   const rt = window._lastRuntimeStatus || {};
+  const sys = window._lastSystemStatus || {};
   const ble = rt.cluster_ble_navi || {};
   const cp = rt.carplay_engine || {};
+  const vp = rt.video_pipeline || {};
   const ap = w.phone_ap || {};
 
   if (w.connected && w.signal_dbm !== null && w.signal_dbm !== undefined) {
@@ -798,12 +898,48 @@ function updateSignalStrip() {
   } else {
     setSigItem('sigPhoneBt', 0, cp.bluetooth_error ? '异常' : '启动中', cp.bluetooth_error ? 'warn' : '');
   }
+
+  const backendTags = {
+    gstreamer: 'gst',
+    ffmpeg_rkmpp: 'mpp',
+    ffmpeg_x264: 'x264',
+    passthrough: '直传'
+  };
+  const bTag = backendTags[vp.backend] || '';
+  if (typeof sys.cpu_pct === 'number' && !isNaN(sys.cpu_pct)) {
+    const cpu = Math.max(0, Math.min(100, sys.cpu_pct));
+    const cpuBars = cpu >= 85 ? 4 : (cpu >= 60 ? 3 : (cpu >= 30 ? 2 : 1));
+    const cpuCls = cpu >= 85 ? 'bad' : (cpu >= 60 ? 'warn' : 'ok');
+    setSigItem('sigSysCpu', cpuBars, Math.round(cpu) + '%' + (bTag ? (' · ' + bTag) : ''), cpuCls);
+  } else {
+    setSigItem('sigSysCpu', 0, bTag || '--', '');
+  }
+
+  if (typeof sys.temp_c === 'number' && !isNaN(sys.temp_c)) {
+    const t = sys.temp_c;
+    const tBars = t >= 80 ? 4 : (t >= 65 ? 3 : (t >= 50 ? 2 : 1));
+    const tCls = t >= 80 ? 'bad' : (t >= 65 ? 'warn' : 'ok');
+    setSigItem('sigSysTemp', tBars, t.toFixed(1) + '°C', tCls);
+  } else {
+    setSigItem('sigSysTemp', 0, '--', '');
+  }
+}
+async function pollSystem() {
+  if (document.hidden) return;
+  try {
+    const r = await fetch('/api/status');
+    const d = await r.json();
+    window._lastRuntimeStatus = d.runtime || {};
+    window._lastSystemStatus = d.system || {};
+    updateSignalStrip();
+  } catch (e) {}
 }
 async function refresh() {
   try {
     const r = await fetch('/api/status');
     const d = await r.json();
     window._lastRuntimeStatus = d.runtime || {};
+    window._lastSystemStatus = d.system || {};
 
     if (d.runtime.cluster_video) {
       setStat('stCluster', '全屏投屏中', 'ok', 'stClusterSub', '仪表画面已接管');
@@ -859,6 +995,7 @@ async function refresh() {
       const el = document.getElementById(k);
       if (el && d.state[k] !== undefined && document.activeElement !== el) el.value = d.state[k];
     }
+    onClusterProtocolChange();
     updateNightScheduleRow();
     const clkMeta = document.getElementById('boxClockMeta');
     if (clkMeta) {
@@ -1441,10 +1578,109 @@ async function rollbackOta() {
 }
 syncPhoneTime(false);
 refreshAll(false);
+setInterval(pollSystem, 5000);
 </script>
 </body>
 </html>
 """
+
+
+class _SystemMetricsSampler:
+    """Zero-subprocess CPU utilization, SoC temperature, and 1-minute loadavg sampler."""
+
+    def __init__(
+        self,
+        *,
+        stat_path: str | Path = "/proc/stat",
+        thermal_dir: str | Path = "/sys/class/thermal",
+        loadavg_path: str | Path = "/proc/loadavg",
+        clock: Callable[[], float] = time.monotonic,
+        min_interval_s: float = 0.25,
+    ) -> None:
+        self._stat_path = Path(stat_path)
+        self._thermal_dir = Path(thermal_dir)
+        self._loadavg_path = Path(loadavg_path)
+        self._clock = clock
+        self._min_interval_s = float(min_interval_s)
+        self._lock = threading.Lock()
+        self._prev_cpu: Optional[tuple[int, int]] = None
+        self._last_sample_s: Optional[float] = None
+        self._last_cpu_pct: Optional[float] = None
+
+    def _read_cpu_totals(self) -> Optional[tuple[int, int]]:
+        try:
+            first_line = self._stat_path.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+        except (OSError, IndexError):
+            return None
+        parts = first_line.split()
+        if len(parts) < 5 or parts[0] != "cpu":
+            return None
+        try:
+            vals = [int(p) for p in parts[1:]]
+        except ValueError:
+            return None
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        total = sum(vals)
+        return total, idle
+
+    def _read_temp_c(self) -> Optional[float]:
+        if not self._thermal_dir.is_dir():
+            return None
+        best: Optional[float] = None
+        try:
+            zones = sorted(self._thermal_dir.glob("thermal_zone*/temp"))
+        except OSError:
+            return None
+        for z in zones:
+            try:
+                raw = z.read_text(encoding="utf-8", errors="ignore").strip()
+                val = float(raw)
+            except (OSError, ValueError):
+                continue
+            temp_c = val / 1000.0 if abs(val) >= 1000.0 else val
+            if -20.0 <= temp_c <= 130.0:
+                if best is None or temp_c > best:
+                    best = temp_c
+        return round(best, 1) if best is not None else None
+
+    def _read_load_1m(self) -> Optional[float]:
+        try:
+            tok = self._loadavg_path.read_text(encoding="utf-8", errors="ignore").split()[0]
+            return round(float(tok), 2)
+        except (OSError, IndexError, ValueError):
+            return None
+
+    def prime(self) -> None:
+        with self._lock:
+            cur = self._read_cpu_totals()
+            if cur is not None:
+                self._prev_cpu = cur
+                self._last_sample_s = self._clock()
+
+    def sample(self) -> dict[str, Optional[float]]:
+        with self._lock:
+            now_s = self._clock()
+            cur = self._read_cpu_totals()
+            if cur is not None:
+                if self._prev_cpu is None:
+                    self._prev_cpu = cur
+                    self._last_sample_s = now_s
+                else:
+                    elapsed = now_s - (self._last_sample_s if self._last_sample_s is not None else now_s)
+                    if self._last_cpu_pct is None or elapsed >= self._min_interval_s:
+                        d_total = cur[0] - self._prev_cpu[0]
+                        d_idle = cur[1] - self._prev_cpu[1]
+                        if d_total > 0:
+                            busy = max(0, min(d_total, d_total - d_idle))
+                            self._last_cpu_pct = round(100.0 * busy / d_total, 1)
+                            self._prev_cpu = cur
+                            self._last_sample_s = now_s
+            cpu_pct = self._last_cpu_pct
+        return {
+            "cpu_pct": cpu_pct,
+            "temp_c": self._read_temp_c(),
+            "load_1m": self._read_load_1m(),
+        }
 
 
 class _FreeBindThreadingHTTPServer(ThreadingHTTPServer):
@@ -1483,6 +1719,7 @@ class WebPortalServer:
         wifi_manager: Optional[BikeWifiManager] = None,
         hotspot_manager: Optional[HotspotManager] = None,
         ota_manager: Optional[OtaManager] = None,
+        system_sampler: Optional[_SystemMetricsSampler] = None,
     ) -> None:
         self.config = config
         self.state_store = state_store
@@ -1500,6 +1737,7 @@ class WebPortalServer:
         self.wifi_manager = wifi_manager
         self.hotspot_manager = hotspot_manager
         self.ota_manager = ota_manager
+        self._sys_sampler = system_sampler or _SystemMetricsSampler()
         self._server: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -1512,6 +1750,7 @@ class WebPortalServer:
     def start(self) -> None:
         if not self.config.enabled or self._server is not None:
             return
+        self._sys_sampler.prime()
         portal = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -1565,6 +1804,7 @@ class WebPortalServer:
                             "sim_trigger_duration_ms": st.sim_trigger_duration_ms,
                         },
                         "runtime": portal.get_runtime_status(),
+                        "system": portal._sys_sampler.sample(),
                     }
                     if portal.ota_manager is not None:
                         payload["ota"] = portal.ota_manager.get_status()

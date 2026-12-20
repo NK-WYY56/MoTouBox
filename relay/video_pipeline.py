@@ -237,6 +237,8 @@ class RkMppVideoPipeline:
         self._dropped_chunks = 0
         self._last_error = ""
         self._rkmpp_failures = 0
+        self._gst_pad_modes = ("rga_i420_box", "rga_nv12_conv_box", "scale_i420_box")
+        self._gst_pad_mode_idx = 0
 
     @property
     def resolved_backend(self) -> str:
@@ -248,7 +250,7 @@ class RkMppVideoPipeline:
 
     def get_stats(self) -> dict[str, Any]:
         with self._lock:
-            return {
+            stats = {
                 "backend": self._resolved_backend,
                 "cluster_active": self._cluster_active,
                 "output_paused": self._output_paused,
@@ -262,6 +264,12 @@ class RkMppVideoPipeline:
                 "dropped_chunks": self._dropped_chunks,
                 "last_error": self._last_error,
             }
+            if self._resolved_backend == "gstreamer":
+                if self.config.viewport_top == 0 and self.config.viewport_height == self.config.cluster_height:
+                    stats["gst_mode"] = "direct"
+                else:
+                    stats["gst_mode"] = self._gst_pad_modes[self._gst_pad_mode_idx]
+            return stats
 
     def _quick_default_backend(self, requested: str) -> str:
         """Zero-subprocess instant backend selection so boot never stalls on gst-inspect/ffmpeg probe."""
@@ -288,14 +296,22 @@ class RkMppVideoPipeline:
             gst_inspect = shutil.which("gst-inspect-1.0")
             if gst and gst_inspect:
                 try:
+                    # Cold GStreamer plugin scan on RK3566 can take ~15s before registry cache is warm
                     res = subprocess.run(
                         [gst_inspect, "mpph264enc"],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
-                        timeout=4.0,
+                        timeout=20.0,
                     )
                     if res.returncode == 0:
-                        return "gstreamer"
+                        res_dec = subprocess.run(
+                            [gst_inspect, "mppvideodec"],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=10.0,
+                        )
+                        if res_dec.returncode == 0:
+                            return "gstreamer"
                 except Exception:
                     pass
 
@@ -611,20 +627,65 @@ class RkMppVideoPipeline:
             except queue.Empty:
                 break
 
+    def _record_hw_failure_locked(self, reason: str) -> None:
+        if self._resolved_backend not in ("ffmpeg_rkmpp", "gstreamer"):
+            return
+        if (
+            self._resolved_backend == "gstreamer"
+            and (self.config.viewport_top != 0 or self.config.viewport_height != self.config.cluster_height)
+            and self._gst_pad_mode_idx + 1 < len(self._gst_pad_modes)
+        ):
+            prev_mode = self._gst_pad_modes[self._gst_pad_mode_idx]
+            self._gst_pad_mode_idx += 1
+            next_mode = self._gst_pad_modes[self._gst_pad_mode_idx]
+            self._rkmpp_failures = 0
+            logger.warning(
+                "GStreamer %s mode failed (%s); switching to %s",
+                prev_mode,
+                reason,
+                next_mode,
+            )
+            return
+        self._rkmpp_failures += 1
+        logger.warning(
+            "Hardware backend %s failed (%s, fail=%d, last_error=%s)",
+            self._resolved_backend,
+            reason,
+            self._rkmpp_failures,
+            self._last_error,
+        )
+        if self._rkmpp_failures >= 2:
+            logger.warning(
+                "Hardware backend %s failed twice; falling back cleanly to ffmpeg_x264",
+                self._resolved_backend,
+            )
+            self._resolved_backend = "ffmpeg_x264"
+
     def _ensure_proc_started(self) -> Optional[subprocess.Popen[bytes]]:
         with self._lock:
             if not self._running or not self._cluster_active or self._resolved_backend == "passthrough":
                 return None
-            if self._proc is not None and self._proc.poll() is None:
-                return self._proc
+            if self._proc is not None:
+                rc = self._proc.poll()
+                if rc is None:
+                    return self._proc
+                self._record_hw_failure_locked(f"exited rc={rc}")
             cmd = self._build_command(self._resolved_backend)
             logger.info("Spawning %s pipeline: %s", self._resolved_backend, " ".join(cmd))
+            proc_env = None
+            if self._resolved_backend == "gstreamer":
+                proc_env = {
+                    **os.environ,
+                    "GST_DEBUG": "2",
+                    "GST_DEBUG_NO_COLOR": "1",
+                }
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 bufsize=0,
+                env=proc_env,
             )
             self._proc = proc
             self._proc_seeded_sps = False
@@ -749,14 +810,7 @@ class RkMppVideoPipeline:
                     still_current = self._proc is proc
                     if still_current:
                         self._last_error = f"stdin write error: {exc}"
-                        if self._resolved_backend in ("ffmpeg_rkmpp", "gstreamer"):
-                            self._rkmpp_failures += 1
-                            if self._rkmpp_failures >= 2:
-                                logger.warning(
-                                    "Hardware backend %s failed twice; falling back cleanly to ffmpeg_x264",
-                                    self._resolved_backend,
-                                )
-                                self._resolved_backend = "ffmpeg_x264"
+                        self._record_hw_failure_locked(f"stdin error: {exc}")
                 if still_current:
                     logger.warning("VideoPipeline stdin write error (%s), restarting transcoder", exc)
                     self._terminate_proc(only_if_proc=proc)
@@ -785,21 +839,66 @@ class RkMppVideoPipeline:
                     pass
 
     def _build_command(self, backend: str) -> list[str]:
-        top = self.config.viewport_top
-        vh = self.config.viewport_height
         cw = self.config.cluster_width
         ch = self.config.cluster_height
-        bottom = max(0, ch - top - vh)
+        raw_top = max(0, min(self.config.viewport_top, ch - 240))
+        raw_bottom = max(0, min(ch - raw_top - self.config.viewport_height, ch - raw_top - 240))
+        if raw_top == 0 and raw_bottom == 0:
+            top = 0
+            bottom = 0
+            vh = ch
+        else:
+            # I420 / NV12 / yuv420p (4:2:0) require even padding offsets and heights to prevent chroma shift.
+            # E.g. user-facing 65/65px (vh=510) encodes cleanly as 64/64px (vh=512, 16-aligned for RKMPP).
+            top = (raw_top // 2) * 2
+            bottom = (raw_bottom // 2) * 2
+            vh = ch - top - bottom
         bps = min(self.config.bitrate_kbps, 2500) * 1000
 
         if backend == "gstreamer":
-            pipeline = (
-                "fdsrc fd=0 ! h264parse ! mppvideodec ! "
-                f"rgaconvert ! videoscale ! video/x-raw,format=NV12,width={cw},height={vh} ! "
-                f"videobox top=-{top} bottom=-{bottom} fill=0 ! "
-                f"mpph264enc bps={bps} gop={self.config.fps} qp-init=24 profile=baseline ! "
-                "video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1"
-            )
+            # Verified on Radxa Zero 3W (Debian 12 / 6.1 BSP / GStreamer 1.22 / gstreamer1.0-rockchip1 1.14-4):
+            # - Live CarPlay H.264 has framerate=0/1 and no VUI timing -> mppvideodec cannot synthesize PTS ->
+            #   compositor always aborts with "Need timestamped buffers!" on frame #1.
+            # - Placing a width/height capsfilter right after mppvideodec (without videoscale) propagates the
+            #   scaled height back to mppvideodec:sink and triggers not-negotiated (-4) on 1280x560 input.
+            # - Therefore use timestamp-free videobox padding with a 3-stage ladder:
+            #     0. rga_i420_box:      mppvideodec RGA scales & converts directly to I420 -> videobox (fastest)
+            #     1. rga_nv12_conv_box: mppvideodec RGA scales to NV12 -> videoconvert -> format=I420 (no W/H caps!) -> videobox
+            #     2. scale_i420_box:    mppvideodec -> videoscale -> videoconvert -> I420 WxH -> videobox (board-verified rc=0)
+            if top == 0 and vh == ch:
+                pipeline = (
+                    f"fdsrc fd=0 ! h264parse ! "
+                    f"mppvideodec format=NV12 width={cw} height={ch} ! "
+                    f"mpph264enc bps={bps} gop=20 qp-init=24 profile=baseline header-mode=each-idr ! "
+                    "video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1"
+                )
+            else:
+                mode = self._gst_pad_modes[self._gst_pad_mode_idx]
+                if mode == "rga_i420_box":
+                    scale_pad = (
+                        f"mppvideodec format=I420 width={cw} height={vh} ! "
+                        f"videobox top=-{top} bottom=-{bottom} fill=0 ! "
+                    )
+                elif mode == "rga_nv12_conv_box":
+                    scale_pad = (
+                        f"mppvideodec format=NV12 width={cw} height={vh} ! "
+                        f"videoconvert ! "
+                        f"video/x-raw,format=I420 ! "
+                        f"videobox top=-{top} bottom=-{bottom} fill=0 ! "
+                    )
+                else:
+                    scale_pad = (
+                        f"mppvideodec ! "
+                        f"videoscale ! "
+                        f"videoconvert ! "
+                        f"video/x-raw,format=I420,width={cw},height={vh} ! "
+                        f"videobox top=-{top} bottom=-{bottom} fill=0 ! "
+                    )
+                pipeline = (
+                    f"fdsrc fd=0 ! h264parse ! {scale_pad}"
+                    f"mpph264enc bps={bps} gop=20 qp-init=24 profile=baseline header-mode=each-idr ! "
+                    "video/x-h264,stream-format=byte-stream,alignment=au ! fdsink fd=1"
+                )
             return ["gst-launch-1.0", "-q", *pipeline.split()]
 
         if backend == "ffmpeg_rkmpp":

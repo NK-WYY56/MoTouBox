@@ -166,7 +166,7 @@ class BikeProfileMeta:
 BIKE_PROFILE_META: Dict[str, BikeProfileMeta] = {
     "kove_450rr": BikeProfileMeta(
         key="kove_450rr",
-        display_name="凯越 450RR · 思骑仪表（4键 / 避让右侧档位浮窗）",
+        display_name="凯越 450RR · 思骑仪表",
         short_label="450RR 思骑",
         cluster_protocol="thinkerride",
         viewport_top=78,
@@ -175,47 +175,29 @@ BIKE_PROFILE_META: Dict[str, BikeProfileMeta] = {
     ),
     "kove_450rr_perf": BikeProfileMeta(
         key="kove_450rr_perf",
-        display_name="凯越 450RR 性能版 · 亿联仪表（无右侧浮窗）",
+        display_name="凯越 450RR 性能版 · 亿联仪表",
         short_label="450RR 性能",
         cluster_protocol="easyconn",
-        viewport_top=0,
-        viewport_height=640,
+        viewport_top=65,
+        viewport_height=510,
         avoid_right_gear_badge=False,
     ),
     "kove_450rr_iom1": BikeProfileMeta(
         key="kove_450rr_iom1",
-        display_name="凯越 450RR 曼岛版一代 · 亿联仪表（无右侧浮窗）",
+        display_name="凯越 450RR 曼岛一代 · 亿联仪表",
         short_label="450RR 曼岛1",
         cluster_protocol="easyconn",
         viewport_top=0,
         viewport_height=640,
         avoid_right_gear_badge=False,
     ),
-    "kove_450rr_iom2": BikeProfileMeta(
-        key="kove_450rr_iom2",
-        display_name="凯越 450RR 曼岛版二代 · 亿联仪表（无右侧浮窗）",
-        short_label="450RR 曼岛2",
-        cluster_protocol="easyconn",
+    "kove_450rr_kove": BikeProfileMeta(
+        key="kove_450rr_kove",
+        display_name="凯越 450RR · 凯越机车",
+        short_label="450RR 凯越",
+        cluster_protocol="erya",
         viewport_top=0,
         viewport_height=640,
-        avoid_right_gear_badge=False,
-    ),
-    "kove_625x": BikeProfileMeta(
-        key="kove_625x",
-        display_name="凯越 625X · 云摩仪表（OTA 扩展预留）",
-        short_label="凯越 625X",
-        cluster_protocol="yunmo",
-        viewport_top=0,
-        viewport_height=640,
-        avoid_right_gear_badge=False,
-    ),
-    "generic_6key": BikeProfileMeta(
-        key="generic_6key",
-        display_name="通用思骑仪表（6键 / 无右侧浮窗）",
-        short_label="通用 6键",
-        cluster_protocol="thinkerride",
-        viewport_top=78,
-        viewport_height=484,
         avoid_right_gear_badge=False,
     ),
 }
@@ -235,7 +217,7 @@ BIKE_PROFILES: Dict[str, RelayConfig] = {
     ),
     "kove_450rr_perf": RelayConfig(
         profile_name="kove_450rr_perf",
-        cluster=ClusterConfig(viewport_top=0, viewport_height=640),
+        cluster=ClusterConfig(viewport_top=65, viewport_height=510),
         gpio=GpioConfig(line_left=None, line_right=None),
     ),
     "kove_450rr_iom1": RelayConfig(
@@ -243,13 +225,8 @@ BIKE_PROFILES: Dict[str, RelayConfig] = {
         cluster=ClusterConfig(viewport_top=0, viewport_height=640),
         gpio=GpioConfig(line_left=None, line_right=None),
     ),
-    "kove_450rr_iom2": RelayConfig(
-        profile_name="kove_450rr_iom2",
-        cluster=ClusterConfig(viewport_top=0, viewport_height=640),
-        gpio=GpioConfig(line_left=None, line_right=None),
-    ),
-    "kove_625x": RelayConfig(
-        profile_name="kove_625x",
+    "kove_450rr_kove": RelayConfig(
+        profile_name="kove_450rr_kove",
         cluster=ClusterConfig(viewport_top=0, viewport_height=640),
         gpio=GpioConfig(line_left=None, line_right=None),
     ),

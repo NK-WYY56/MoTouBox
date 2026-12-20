@@ -48,7 +48,7 @@ class HotspotManager:
             self.state_store.update(box_name=name, wifi_password=pwd)
             self._patch_hostapd_conf(name, pwd)
             self._patch_bluetooth_conf(name)
-            self._schedule_restart()
+            self._schedule_restart(name)
         logger.info("Updated hotspot & Bluetooth name -> %s", name)
         return {"ok": True, "box_name": name, "wifi_password": pwd, "restarting": True}
 
@@ -78,27 +78,45 @@ class HotspotManager:
         if not self.bt_main_conf.exists():
             return
         text = self.bt_main_conf.read_text(encoding="utf-8", errors="replace")
-        if re.search(r"^#?Name\s*=.*$", text, flags=re.MULTILINE):
+        if re.search(r"^\s*#?\s*Name\s*=.*$", text, flags=re.MULTILINE):
             text = re.sub(
-                r"^#?Name\s*=.*$",
+                r"^\s*#?\s*Name\s*=.*$",
                 lambda _m: f"Name = {name}",
                 text,
                 count=1,
                 flags=re.MULTILINE,
             )
+        elif re.search(r"^\[General\]\s*$", text, flags=re.MULTILINE):
+            text = re.sub(
+                r"^(\[General\]\s*)$",
+                lambda m: f"{m.group(1)}\nName = {name}",
+                text,
+                count=1,
+                flags=re.MULTILINE,
+            )
+        else:
+            text = f"[General]\nName = {name}\n\n" + text
         tmp = self.bt_main_conf.with_suffix(".conf.tmp")
         tmp.write_text(text, encoding="utf-8")
         tmp.replace(self.bt_main_conf)
         sync_file_to_overlay_lower(self.bt_main_conf)
 
-    def _schedule_restart(self) -> None:
+    def _schedule_restart(self, name: str = "") -> None:
         def _delayed() -> None:
             time.sleep(1.5)
-            self._apply_restart_fn()
+            if self._apply_restart_fn is not None and self._apply_restart_fn != self._default_restart:
+                self._apply_restart_fn()
+            else:
+                self._default_restart(name)
 
         threading.Thread(target=_delayed, name="HotspotRestart", daemon=True).start()
 
     @staticmethod
-    def _default_restart() -> None:
+    def _default_restart(name: str = "") -> None:
+        if name:
+            # Update BlueZ persistent alias & raw HCI local name so scanners see it immediately
+            subprocess.run(["bluetoothctl", "system-alias", name], check=False, timeout=5.0)
+            subprocess.run(["hciconfig", "hci0", "name", name], check=False, timeout=5.0)
+        subprocess.run(["systemctl", "restart", "bluetooth.service"], check=False, timeout=15.0)
         subprocess.run(["systemctl", "restart", "hostapd.service"], check=False, timeout=15.0)
         subprocess.run(["systemctl", "restart", "siqi-relay.service"], check=False, timeout=15.0)

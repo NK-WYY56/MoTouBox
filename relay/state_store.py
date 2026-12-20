@@ -17,7 +17,7 @@ from .persist import atomic_write_text, sync_file_to_overlay_lower
 logger = logging.getLogger("siqi.state")
 
 VALID_ACTIVE_MODES = ("auto", "carplay", "carlife")
-VALID_CLUSTER_PROTOCOLS = ("thinkerride", "easyconn", "yunmo", "erya")
+VALID_CLUSTER_PROTOCOLS = ("thinkerride", "easyconn", "erya")
 VALID_NIGHT_MODES = ("auto", "night", "day")
 VALID_VIDEO_MODES = ("transcode", "passthrough")
 

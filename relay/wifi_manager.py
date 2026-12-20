@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -171,16 +172,56 @@ class BikeWifiManager:
     @staticmethod
     def _default_run_cmd(cmd: list[str], timeout: float = 8.0) -> tuple[int, str]:
         try:
-            res = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
-                timeout=timeout,
+                start_new_session=True,
             )
-            return res.returncode, res.stdout or ""
+            try:
+                out, _ = proc.communicate(timeout=timeout)
+                return proc.returncode or 0, out or ""
+            except subprocess.TimeoutExpired as exc:
+                # Kill the whole process group so forked helpers like dhclient never linger and
+                # flush wlan_bike mid-video after timing out (which logs "write to parent: Broken pipe").
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.communicate(timeout=1.0)
+                except Exception:
+                    pass
+                return 1, str(exc)
         except Exception as exc:
             return 1, str(exc)
+
+    def _get_interface_ipv4(self) -> str:
+        rc_ip, out_ip = self._run_cmd(["ip", "-4", "-o", "addr", "show", "dev", self.interface], 2.0)
+        if rc_ip == 0:
+            m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)", out_ip)
+            if m:
+                return m.group(1)
+        return ""
+
+    def _request_dhcp_safely(self, reason: str) -> None:
+        if self._get_interface_ipv4():
+            return
+        # If ifupdown already has a dhclient acquiring a lease for wlan_bike, wait briefly for it
+        # instead of spawning a duplicate dhclient -1 that could race and reset the IP mid-video.
+        rc_pg, out_pg = self._run_cmd(["pgrep", "-f", f"dhclient.*{self.interface}"], 2.0)
+        if rc_pg == 0 and out_pg.strip():
+            logger.info("wlan_bike heal (%s): dhclient already active -> waiting instead of spawning duplicate", reason)
+            for _ in range(6):
+                self._sleep(0.5)
+                if self._get_interface_ipv4():
+                    return
+            return
+        self._run_cmd(["dhclient", "-1", self.interface], 8.0)
 
     def list_saved_networks(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -478,35 +519,30 @@ class BikeWifiManager:
                     reason,
                     ssid,
                 )
-                self._run_cmd(["dhclient", "-1", self.interface], 8.0)
+                self._request_dhcp_safely(reason)
                 self._run_cmd(["iw", "dev", self.interface, "set", "power_save", "off"], 2.0)
                 st = self.get_status()
                 return {"action": "dhcp_only", **st}
 
             if connected:
-                if reason == "cluster_stall":
-                    logger.warning(
-                        "wlan_bike heal (%s): forcing disconnect/reconnect (%s, %s) to reset cluster session",
-                        reason,
-                        ssid,
-                        ip_addr,
-                    )
-                    self._run_cmd(["wpa_cli", "-i", self.interface, "disconnect"], 3.0)
-                    self._sleep(1.0)
-                    self._run_cmd(["wpa_cli", "-i", self.interface, "reconnect"], 4.0)
-                    self._sleep(2.5)
-                else:
-                    logger.warning(
-                        "wlan_bike heal (%s): associated (%s, %s) but cluster 17818 offline -> reassociating",
-                        reason,
-                        ssid,
-                        ip_addr,
-                    )
-                    self._run_cmd(["wpa_cli", "-i", self.interface, "reassociate"], 4.0)
-                    self._sleep(1.5)
+                # Already associated with a valid IPv4 address!
+                # Never forcibly disconnect/reassociate on boot_wait (e.g. home Wi-Fi or cluster booting),
+                # which would cause repeated Wi-Fi drops. Only gently reassociate on an actual mid-session drop.
+                self._run_cmd(["iw", "dev", self.interface, "set", "power_save", "off"], 2.0)
+                if reason != "dropped":
+                    st = self.get_status()
+                    return {"action": "noop_connected", **st}
+                logger.warning(
+                    "wlan_bike heal (%s): associated (%s, %s) but cluster 17818 dropped -> reassociating once",
+                    reason,
+                    ssid,
+                    ip_addr,
+                )
+                self._run_cmd(["wpa_cli", "-i", self.interface, "reassociate"], 4.0)
+                self._sleep(1.5)
                 st_mid = self.get_status()
                 if st_mid.get("connected") and not st_mid.get("ip"):
-                    self._run_cmd(["dhclient", "-1", self.interface], 8.0)
+                    self._request_dhcp_safely(reason)
                 self._run_cmd(["iw", "dev", self.interface, "set", "power_save", "off"], 2.0)
                 st = self.get_status()
                 return {"action": "reassociate", **st}
@@ -526,7 +562,7 @@ class BikeWifiManager:
                 if st_mid.get("connected"):
                     break
             if st_mid.get("connected") and not st_mid.get("ip"):
-                self._run_cmd(["dhclient", "-1", self.interface], 8.0)
+                self._request_dhcp_safely(reason)
             self._run_cmd(["iw", "dev", self.interface, "set", "power_save", "off"], 2.0)
             st = self.get_status()
             return {"action": "enable_reassociate", **st}

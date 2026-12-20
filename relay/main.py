@@ -33,6 +33,8 @@ from .gpio_controller import (
 )
 from .hotspot_manager import HotspotManager
 from .kove_cluster import KoveClusterServer
+from .easyconn_ble import EasyConnBleProvisioner
+from .easyconn_cluster import EasyConnClusterServer
 from .launcher_ui import ClusterLauncherUI
 from .ota_manager import OtaManager
 from .route_guidance import RouteGuidanceSnapshot
@@ -50,12 +52,17 @@ class SiQiZero3WDaemon:
     def __init__(self, config: Optional[RelayConfig] = None) -> None:
         self.config = config or RelayConfig()
         self.state_store = StateStore(self.config.state_file)
-        self.cluster = KoveClusterServer(self.config.cluster)
+        saved_state = self.state_store.snapshot()
+        self._cluster_protocol: str = saved_state.cluster_protocol
+        self._cluster_override: Any = None
+        self.thinkerride_cluster = KoveClusterServer(self.config.cluster)
+        self.easyconn_cluster = EasyConnClusterServer(self.config.cluster)
+        self._started = False
         backend = MockGpioBackend() if self.config.use_mock_gpio else None
         self.gpio = GpioHandlebarController(self.config.gpio, backend=backend)
         self.video = RkMppVideoPipeline(
             self.config.cluster,
-            on_encoded_frame=self.cluster.enqueue_h264_frame,
+            on_encoded_frame=lambda frame, is_key: self.cluster.enqueue_h264_frame(frame, is_key),
             backend_mode=self.config.video_backend,
         )
         self.carlife = CarLifeReceiver(
@@ -69,7 +76,6 @@ class SiQiZero3WDaemon:
             self.config.carplay,
             on_video_h264=lambda chunk: self._on_carplay_video_chunk(chunk, complete_au=False),
         )
-        saved_state = self.state_store.snapshot()
         self.video.update_viewport(saved_state.viewport_top, saved_state.viewport_height)
         effective_cp_cfg = replace(
             self.config.carplay_engine,
@@ -110,6 +116,16 @@ class SiQiZero3WDaemon:
             is_clock_synced=lambda: self._clock_synced,
             on_device_learned=self._on_cluster_ble_learned,
             on_bt_bonded=self.carplay_engine.persist_bluetooth_storage,
+        )
+        self._last_wifi_check_s = 0.0
+        self._last_wifi_ssid = ""
+        self.easyconn_ble = EasyConnBleProvisioner(
+            adapter_name=effective_cp_cfg.bluetooth_adapter,
+            enabled=(self._cluster_protocol == "easyconn"),
+            is_cluster_streaming=self.easyconn_cluster.is_video_active,
+            is_wifi_connected_to=self._is_wlan_bike_connected_to,
+            on_dash_wifi_credentials=self._on_easyconn_wifi_credentials,
+            on_dash_ip_discovered=self.easyconn_cluster.hint_dash_ip,
         )
         self._boot_mono_s = time.monotonic()
         self._first_phone_connect_s: Optional[float] = None
@@ -175,10 +191,14 @@ class SiQiZero3WDaemon:
         self._cluster_ever_connected = False
         self._cluster_lost_since_s: Optional[float] = None
         self._last_bike_wifi_heal_s = 0.0
+        self._bike_wifi_heal_attempts = 0
         self._bike_wifi_heal_inflight = False
         self._fullscreen_trigger_mono: Optional[float] = None
         self._fullscreen_retry_count = 0
-        self._fullscreen_wifi_healed = False
+        self._fullscreen_delay_timer: Optional[threading.Timer] = None
+        self._cluster_video_ever_active = False
+        self._boot_ctrl_recycled = False
+        self._post_recycle_trigger_pending = False
         self._stop_evt = threading.Event()
         self._launcher_render_evt = threading.Event()
         self._launcher_force_render = False
@@ -189,12 +209,23 @@ class SiQiZero3WDaemon:
         self._sync_gpio_mode()
         self._wire_callbacks()
 
+    @property
+    def cluster(self) -> Any:
+        if self._cluster_override is not None:
+            return self._cluster_override
+        return self.easyconn_cluster if self._cluster_protocol == "easyconn" else self.thinkerride_cluster
+
+    @cluster.setter
+    def cluster(self, value: Any) -> None:
+        self._cluster_override = value
+
     def _wire_callbacks(self) -> None:
-        self.cluster.on_cluster_connected = self._on_cluster_control_connected
-        self.cluster.on_cluster_disconnected = self._on_cluster_control_disconnected
-        self.cluster.on_video_active = self._on_cluster_video_active
-        self.cluster.on_video_closed = self._on_cluster_video_closed
-        self.cluster.on_need_keyframe = self._on_cluster_need_keyframe
+        for srv in (self.thinkerride_cluster, self.easyconn_cluster):
+            srv.on_cluster_connected = self._on_cluster_control_connected
+            srv.on_cluster_disconnected = self._on_cluster_control_disconnected
+            srv.on_video_active = self._on_cluster_video_active
+            srv.on_video_closed = self._on_cluster_video_closed
+            srv.on_need_keyframe = self._on_cluster_need_keyframe
         self.gpio.on_action = self._on_handlebar_action
         self.gpio.on_state_changed = self._on_fsm_state_changed
 
@@ -275,6 +306,7 @@ class SiQiZero3WDaemon:
             "phone_channel": phone_channel,
             "launcher_overlay_active": self._launcher_overlay_active,
             "night_mode_active": bool(self._last_pushed_night),
+            "ext_ant_enabled": (sys.platform == "linux" and os.path.exists("/proc/device-tree/board-antenna")),
             "box_time": self._box_local_time_str(),
             "clock_synced": self._clock_synced,
             "clock_source": self._clock_source,
@@ -282,6 +314,7 @@ class SiQiZero3WDaemon:
             "last_key_latency_ms": self._last_key_latency_ms,
             "cluster_navi": self.cluster.get_navi_status(),
             "cluster_ble_navi": self.cluster_ble_navi.get_status(),
+            "easyconn_ble": self.easyconn_ble.get_status(),
             "carplay_engine": self.carplay_engine.get_status(),
             "carlife": self.carlife.get_status(),
             "video_pipeline": self.video.get_stats(),
@@ -376,21 +409,46 @@ class SiQiZero3WDaemon:
             except OSError:
                 pass
 
+    def _is_phone_ready(self) -> bool:
+        return (
+            self.carlife.is_connected()
+            or self._is_carplay_active()
+            or self.carplay_engine.is_control_connected()
+        )
+
     def _on_cluster_control_connected(self, _ip: str) -> None:
         self._cluster_ever_connected = True
         self._cluster_lost_since_s = None
+        self._bike_wifi_heal_attempts = 0
         threading.Thread(
             target=self._apply_runtime_low_latency_tuning,
             name="WifiPowerSaveOff",
             daemon=True,
         ).start()
-        if self._fullscreen_wifi_healed:
-            self._fullscreen_wifi_healed = False
-            st = self.state_store.snapshot()
-            if st.auto_fullscreen_enabled and not self.gpio.manual_exit_locked:
-                self._fullscreen_trigger_mono = time.monotonic()
-                self.gpio.trigger_auto_fullscreen(st.sim_trigger_duration_ms, force=True)
-                return
+        if self._post_recycle_trigger_pending:
+            self._post_recycle_trigger_pending = False
+
+            def _delayed_recycle_trigger() -> None:
+                if self._stop_evt.wait(1.3):
+                    return
+                st = self.state_store.snapshot()
+                if (
+                    st.auto_fullscreen_enabled
+                    and self.cluster.is_control_connected()
+                    and (not self.cluster.is_video_active())
+                    and (not self.gpio.manual_exit_locked)
+                ):
+                    ok = bool(self.gpio.trigger_auto_fullscreen(st.sim_trigger_duration_ms, force=True))
+                    if ok:
+                        self._fullscreen_trigger_mono = time.monotonic()
+                        self._fullscreen_retry_count = 1
+
+            threading.Thread(
+                target=_delayed_recycle_trigger,
+                name="PostRecycleFullscreen",
+                daemon=True,
+            ).start()
+            return
         self._maybe_trigger_auto_fullscreen()
 
     def _on_cluster_control_disconnected(self) -> None:
@@ -414,11 +472,12 @@ class SiQiZero3WDaemon:
             self._bike_wifi_heal_inflight = False
 
     def _maybe_heal_bike_cluster_link(self, now_m: float) -> None:
-        """Self-heal wlan_bike (wpa_cli + DHCP) on slow boot, 17818 drops, or stalled 15456 video."""
+        """Non-destructive wlan_bike self-heal: only recover offline/no-IP wlan_bike; never tear down an active 17818 link."""
         if sys.platform != "linux":
             return
         if self.cluster.is_control_connected():
             self._cluster_lost_since_s = None
+            self._bike_wifi_heal_attempts = 0
             if self.cluster.is_video_active() or self.gpio.manual_exit_locked:
                 self._fullscreen_trigger_mono = None
                 self._fullscreen_retry_count = 0
@@ -427,59 +486,76 @@ class SiQiZero3WDaemon:
             if (
                 st.auto_fullscreen_enabled
                 and self._fullscreen_trigger_mono is not None
-                and not self._bike_wifi_heal_inflight
+                and self._fullscreen_retry_count == 0
+                and (now_m - self._fullscreen_trigger_mono) >= 6.0
             ):
-                elapsed = now_m - self._fullscreen_trigger_mono
-                if self._fullscreen_retry_count == 0 and elapsed >= 6.0:
-                    self._fullscreen_retry_count = 1
+                self._fullscreen_retry_count = 1
+                logger.warning(
+                    "Cluster 17818 online but 15456 video not active after %.1fs -> reinforcing full handshake & retrying SIM_TRIGGER once",
+                    now_m - self._fullscreen_trigger_mono,
+                )
+                self.cluster.send_handshake_refresh()
+                self.gpio.trigger_auto_fullscreen(st.sim_trigger_duration_ms, force=True)
+                return
+            age_fn = getattr(self.cluster, "control_connected_age_s", None)
+            ack_fn = getattr(self.cluster, "has_ctrl_keepalive_ack", None)
+            ctrl_age_s = float(age_fn()) if callable(age_fn) else 0.0
+            has_ack = bool(ack_fn()) if callable(ack_fn) else True
+            if (
+                not self._boot_ctrl_recycled
+                and not self._cluster_video_ever_active
+                and not self.cluster.is_heartbeat_connected()
+            ):
+                stale_after_retry = (
+                    st.auto_fullscreen_enabled
+                    and self._fullscreen_retry_count == 1
+                    and self._fullscreen_trigger_mono is not None
+                    and (now_m - self._fullscreen_trigger_mono) >= 11.0
+                )
+                stale_early_boot = (
+                    (not st.auto_fullscreen_enabled or self._fullscreen_trigger_mono is None)
+                    and self._is_phone_ready()
+                    and (not has_ack)
+                    and ctrl_age_s >= 10.0
+                )
+                if stale_after_retry or stale_early_boot:
+                    self._boot_ctrl_recycled = True
+                    self._fullscreen_trigger_mono = None
+                    self._fullscreen_retry_count = 0
+                    if st.auto_fullscreen_enabled:
+                        self._post_recycle_trigger_pending = True
                     logger.warning(
-                        "Cluster 17818 online but 15456 video not active after %.1fs -> refreshing 17818 handshake & retrying SIM_TRIGGER",
-                        elapsed,
-                    )
-                    self.cluster.send_handshake_refresh()
-                    self.gpio.trigger_auto_fullscreen(st.sim_trigger_duration_ms, force=True)
-                elif (
-                    not self._fullscreen_wifi_healed
-                    and elapsed >= 14.0
-                    and (self._last_bike_wifi_heal_s <= 0.0 or (now_m - self._last_bike_wifi_heal_s) >= 20.0)
-                    and self.wifi_manager.list_saved_networks()
-                ):
-                    self._fullscreen_wifi_healed = True
-                    self._last_bike_wifi_heal_s = now_m
-                    self._bike_wifi_heal_inflight = True
-                    logger.warning(
-                        "Cluster 17818 online but 15456 video stalled (hb=%s) -> disconnecting 17818 & reconnecting %s",
-                        self.cluster.is_heartbeat_connected(),
-                        self.wifi_manager.interface,
+                        "Cluster 17818 stale early-boot socket detected (age=%.1fs, hb=False, ack=%s) -> recycling 17818 TCP once without dropping Wi-Fi",
+                        ctrl_age_s,
+                        has_ack,
                     )
                     self.cluster.disconnect_control()
-                    threading.Thread(
-                        target=self._run_bike_wifi_heal,
-                        args=("cluster_stall",),
-                        name="BikeWifiHeal",
-                        daemon=True,
-                    ).start()
             return
         if self._bike_wifi_heal_inflight:
             return
         if self._cluster_ever_connected:
-            if self._cluster_lost_since_s is None or (now_m - self._cluster_lost_since_s) < 10.0:
+            if self._cluster_lost_since_s is None or (now_m - self._cluster_lost_since_s) < 15.0:
                 return
             reason = "dropped"
         else:
             if (now_m - self._boot_mono_s) < 12.0:
                 return
             reason = "boot_wait"
-        if self._last_bike_wifi_heal_s > 0.0 and (now_m - self._last_bike_wifi_heal_s) < 20.0:
+        # Backoff (45s -> 90s) so we never spam reassociate or cause Wi-Fi flapping
+        attempts = getattr(self, "_bike_wifi_heal_attempts", 0)
+        min_interval = 45.0 if attempts == 0 else 90.0
+        if self._last_bike_wifi_heal_s > 0.0 and (now_m - self._last_bike_wifi_heal_s) < min_interval:
             return
         if not self.wifi_manager.list_saved_networks():
             self._last_bike_wifi_heal_s = now_m
             return
         self._last_bike_wifi_heal_s = now_m
+        self._bike_wifi_heal_attempts = attempts + 1
         self._bike_wifi_heal_inflight = True
         logger.warning(
-            "Cluster 17818 offline (%s) -> healing %s (wpa_cli + DHCP) in background",
+            "Cluster 17818 offline (%s, attempt=%d) -> checking %s (wpa_cli + DHCP) in background",
             reason,
+            self._bike_wifi_heal_attempts,
             self.wifi_manager.interface,
         )
         threading.Thread(
@@ -548,6 +624,7 @@ class SiQiZero3WDaemon:
             "clock_synced": True,
             "clock_source": self._clock_source,
             "night_mode_active": bool(self._last_pushed_night),
+            "ext_ant_enabled": (sys.platform == "linux" and os.path.exists("/proc/device-tree/board-antenna")),
         }
 
     def _on_wall_clock_synced(
@@ -589,14 +666,34 @@ class SiQiZero3WDaemon:
         self.carplay_engine.set_cluster_ble_mac(clean)
         logger.info("Saved Kove cluster BLE device: %s [%s]", name, clean)
 
+    def _is_wlan_bike_connected_to(self, target_ssid: str) -> bool:
+        now = time.monotonic()
+        if (now - self._last_wifi_check_s) >= 2.0:
+            self._last_wifi_check_s = now
+            try:
+                st = self.wifi_manager.get_status()
+                self._last_wifi_ssid = str(st.get("ssid", "") or "") if st.get("connected") else ""
+            except Exception:
+                self._last_wifi_ssid = ""
+        return bool(target_ssid and self._last_wifi_ssid == target_ssid)
+
+    def _on_easyconn_wifi_credentials(self, ssid: str, password: str, is_p2p: bool) -> None:
+        logger.info("EasyConn BLE woke cluster Wi-Fi: ssid=%s (p2p=%s) -> connecting wlan_bike", ssid, is_p2p)
+        try:
+            self.wifi_manager.connect(ssid, password)
+        except Exception as exc:
+            logger.warning("EasyConn auto-connect wlan_bike(%s) failed: %s", ssid, exc)
+
     def _sync_cluster_ble_gate(self) -> None:
         st = self.state_store.snapshot()
-        allow = (
-            st.cluster_ble_navi_enabled
-            and (not self.carlife.is_connected())
-            and self.carplay_engine.is_bt_idle_for_cluster_ble()
-        )
-        self.cluster_ble_navi.set_allowed(allow)
+        bt_idle = (not self.carlife.is_connected()) and self.carplay_engine.is_bt_idle_for_cluster_ble()
+        proto = getattr(self, "_cluster_protocol", st.cluster_protocol)
+        is_ec = proto == "easyconn"
+        self.cluster_ble_navi.set_allowed(st.cluster_ble_navi_enabled and (not is_ec) and bt_idle)
+        ec_ble = getattr(self, "easyconn_ble", None)
+        if ec_ble is not None:
+            ec_ble.set_enabled(is_ec)
+            ec_ble.set_allowed(is_ec and bt_idle)
 
     def _reclaim_bt_from_cluster_ble(self) -> None:
         self.cluster_ble_navi.release_sync(timeout_s=1.5)
@@ -887,6 +984,8 @@ class SiQiZero3WDaemon:
 
     def _on_cluster_video_active(self) -> None:
         logger.info("Cluster 15456 video active -> switching PhotoMOS to CARPLAY_INTERCEPT")
+        self._cluster_video_ever_active = True
+        self._post_recycle_trigger_pending = False
         self._launcher_overlay_active = False
         self._carplay_wakeup_gen += 1
         self.gpio.set_casting_active(True)
@@ -1146,17 +1245,31 @@ class SiQiZero3WDaemon:
             return
         if not self.cluster.is_control_connected() or self.cluster.is_video_active():
             return
-        phone_ready = (
-            self.carlife.is_connected()
-            or self._is_carplay_active()
-            or self.carplay_engine.is_control_connected()
-        )
-        if phone_ready:
-            ok = bool(self.gpio.trigger_auto_fullscreen(st.sim_trigger_duration_ms, force=False))
-            if ok:
-                self._fullscreen_trigger_mono = time.monotonic()
-                self._fullscreen_retry_count = 0
-                self._fullscreen_wifi_healed = False
+        if not self._is_phone_ready():
+            return
+        # On Linux, if 17818 just connected (< 1.2s ago), wait briefly so the cluster finishes
+        # parsing the initial 17818 handshake before pulsing SIM_TRIGGER (prevents 3ms race).
+        if sys.platform == "linux":
+            age_fn = getattr(self.cluster, "control_connected_age_s", None)
+            age_s = float(age_fn()) if callable(age_fn) else 0.0
+            if 0.0 < age_s < 1.2:
+                prev = self._fullscreen_delay_timer
+                if prev is None or not prev.is_alive():
+                    delay_s = max(0.3, 1.3 - age_s)
+                    logger.info(
+                        "Cluster 17818 just connected (%.2fs ago) -> deferring SIM_TRIGGER by %.2fs for cluster handshake settle",
+                        age_s,
+                        delay_s,
+                    )
+                    t = threading.Timer(delay_s, self._maybe_trigger_auto_fullscreen)
+                    t.daemon = True
+                    self._fullscreen_delay_timer = t
+                    t.start()
+                return
+        ok = bool(self.gpio.trigger_auto_fullscreen(st.sim_trigger_duration_ms, force=False))
+        if ok:
+            self._fullscreen_trigger_mono = time.monotonic()
+            self._fullscreen_retry_count = 0
 
     def _on_confirm_phone_switch(self, target_mode: str, *, preferred_address: Optional[str] = None) -> None:
         """User confirmed dual-phone switch: actively disconnect current phone & actively dial target phone."""
@@ -1228,6 +1341,17 @@ class SiQiZero3WDaemon:
     def _on_launcher_state_updated(self, state: RelayState) -> None:
         self._boot_fallback_widened = False
         self.launcher.mark_dirty()
+        if state.cluster_protocol != self._cluster_protocol:
+            prev_proto = self._cluster_protocol
+            prev_srv = self.cluster
+            self._cluster_protocol = state.cluster_protocol
+            if self._started:
+                logger.info("Switching cluster protocol: %s -> %s", prev_proto, state.cluster_protocol)
+                try:
+                    prev_srv.stop()
+                except Exception:
+                    logger.exception("Failed stopping previous cluster server")
+                self.cluster.start()
         self.video.update_viewport(state.viewport_top, state.viewport_height)
         self.cluster_ble_navi.set_config(
             enabled=state.cluster_ble_navi_enabled,
@@ -1491,7 +1615,12 @@ class SiQiZero3WDaemon:
         self.carplay.send_key_action(action)
 
     def start(self) -> None:
-        logger.info("Starting SiQiZero3WDaemon (video_backend=%s)", self.video.resolved_backend)
+        logger.info(
+            "Starting SiQiZero3WDaemon (cluster_protocol=%s, video_backend=%s)",
+            self._cluster_protocol,
+            self.video.resolved_backend,
+        )
+        self._started = True
         self._stop_evt.clear()
         threading.Thread(
             target=self._apply_runtime_low_latency_tuning,
@@ -1505,6 +1634,7 @@ class SiQiZero3WDaemon:
         self.carplay.start()
         self.carplay_engine.start()
         self.cluster_ble_navi.start()
+        self.easyconn_ble.start()
         self.web_portal.start()
         self._launcher_thread = threading.Thread(
             target=self._launcher_refresh_loop, name="LauncherRender", daemon=True
@@ -1521,11 +1651,16 @@ class SiQiZero3WDaemon:
         self._launcher_render_evt.set()
         self.launcher.close_encoder()
         self.web_portal.stop()
+        self.easyconn_ble.stop()
         self.cluster_ble_navi.stop()
         self.carplay_engine.stop()
         self.carplay.stop()
         self.carlife.stop()
-        self.cluster.stop()
+        self._started = False
+        self.thinkerride_cluster.stop()
+        self.easyconn_cluster.stop()
+        if self._cluster_override is not None:
+            self._cluster_override.stop()
         self.video.stop()
         self.gpio.stop()
 

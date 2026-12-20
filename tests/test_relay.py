@@ -577,14 +577,24 @@ class GpioFsmTests(unittest.TestCase):
         from relay.persist import sync_dir_to_overlay_lower, sync_file_to_overlay_lower
         from relay.state_store import resolve_night_mode
 
-        # 1. Verify SiQi 450RR avoids right ECO/Gear badge, while EasyConn 450RR trims do NOT
+        # 1. Verify SiQi 450RR avoids right ECO/Gear badge, while EasyConn/Kove trims do NOT
         siqi = get_bike_profile_meta("kove_450rr")
         self.assertTrue(siqi.avoid_right_gear_badge)
         self.assertEqual((siqi.cluster_protocol, siqi.viewport_top, siqi.viewport_height), ("thinkerride", 78, 484))
-        for trim in ("kove_450rr_perf", "kove_450rr_iom1", "kove_450rr_iom2"):
-            m = get_bike_profile_meta(trim)
-            self.assertFalse(m.avoid_right_gear_badge, trim)
-            self.assertEqual((m.cluster_protocol, m.viewport_top, m.viewport_height), ("easyconn", 0, 640))
+        perf = get_bike_profile_meta("kove_450rr_perf")
+        self.assertFalse(perf.avoid_right_gear_badge)
+        self.assertEqual((perf.cluster_protocol, perf.viewport_top, perf.viewport_height), ("easyconn", 65, 510))
+        iom1 = get_bike_profile_meta("kove_450rr_iom1")
+        self.assertFalse(iom1.avoid_right_gear_badge)
+        self.assertEqual((iom1.cluster_protocol, iom1.viewport_top, iom1.viewport_height), ("easyconn", 0, 640))
+        kove_app = get_bike_profile_meta("kove_450rr_kove")
+        self.assertFalse(kove_app.avoid_right_gear_badge)
+        self.assertEqual((kove_app.cluster_protocol, kove_app.viewport_top, kove_app.viewport_height), ("erya", 0, 640))
+        from relay.config import BIKE_PROFILE_ORDER
+        self.assertEqual(
+            BIKE_PROFILE_ORDER,
+            ("kove_450rr", "kove_450rr_perf", "kove_450rr_iom1", "kove_450rr_kove"),
+        )
 
         # 2. Verify Night Mode resolution (day / night / auto time boundaries)
         self.assertTrue(resolve_night_mode("night"))
@@ -610,7 +620,7 @@ class GpioFsmTests(unittest.TestCase):
             snap = st.snapshot()
             self.assertEqual(snap.bike_profile, "kove_450rr_perf")
             self.assertEqual(snap.cluster_protocol, "easyconn")
-            self.assertEqual((snap.viewport_top, snap.viewport_height), (0, 640))
+            self.assertEqual((snap.viewport_top, snap.viewport_height), (65, 510))
 
             # 4. Verify dedicated /data persistence helper mirrors file & directory atomically
             data_persist = root / "data_persist"
@@ -1097,6 +1107,12 @@ class VideoAndPhoneProtocolTests(unittest.TestCase):
             self.assertIn("wpa_passphrase=87654321", hostapd_f.read_text(encoding="utf-8"))
             self.assertIn("Name = KOVE-88", bt_f.read_text(encoding="utf-8"))
             self.assertEqual(st_store.snapshot().box_name, "KOVE-88")
+
+            # Also verify main.conf without an existing Name line inserts Name under [General]
+            bt_f.write_text("[General]\nClass = 0x200408\n", encoding="utf-8")
+            hm.update_hotspot("KOVE-99", "87654321")
+            bt_text = bt_f.read_text(encoding="utf-8")
+            self.assertIn("[General]\nName = KOVE-99\n", bt_text)
 
             # Handlebar UP + DOWN 3s combo -> RESET_BT_PAIRING
             clk = FakeClock(initial=50.0)
@@ -4787,6 +4803,41 @@ class CarPlayUxFlowTests(unittest.TestCase):
             self.assertIn(["wpa_cli", "-i", "wlan_bike", "reassociate"], cmds_2)
             self.assertIn(["dhclient", "-1", "wlan_bike"], cmds_2)
 
+            # 3e. Already associated WITH IPv4 on boot_wait -> noop_connected (never drop Wi-Fi!)
+            cmds_4: list[list[str]] = []
+            wm4 = BikeWifiManager(
+                interface="wlan_bike",
+                wpa_conf_path=str(conf_path),
+                run_cmd=lambda cmd, _t: (
+                    cmds_4.append(cmd)
+                    or (
+                        (0, "ssid=Kove450RR\nwpa_state=COMPLETED\nip_address=192.168.10.2\n")
+                        if cmd[:3] == ["wpa_cli", "-i", "wlan_bike"]
+                        else (0, "")
+                    )
+                ),
+                sleep_fn=lambda _s: None,
+            )
+            res4 = wm4.heal_bike_link(reason="boot_wait")
+            self.assertEqual(res4["action"], "noop_connected")
+            self.assertNotIn(["wpa_cli", "-i", "wlan_bike", "reassociate"], cmds_4)
+            self.assertNotIn(["wpa_cli", "-i", "wlan_bike", "disconnect"], cmds_4)
+
+            # 3f. Active dhclient already running on wlan_bike -> wait instead of spawning duplicate dhclient -1
+            cmds_5: list[list[str]] = []
+
+            def _run_dup_dhcp(cmd: list[str], _t: float) -> tuple[int, str]:
+                cmds_5.append(cmd)
+                if cmd[:3] == ["wpa_cli", "-i", "wlan_bike"] and cmd[3] == "status":
+                    return 0, "ssid=Kove450RR\nwpa_state=COMPLETED\n"
+                if cmd[0] == "pgrep":
+                    return 0, "1057\n"
+                return 0, ""
+
+            wm5 = BikeWifiManager(interface="wlan_bike", wpa_conf_path=str(conf_path), run_cmd=_run_dup_dhcp, sleep_fn=lambda _s: None)
+            wm5.heal_bike_link(reason="boot_wait")
+            self.assertNotIn(["dhclient", "-1", "wlan_bike"], cmds_5)
+
             # 3d. wpa_cli status unavailable -> systemctl restart ifup@wlan_bike.service
             cmds_3: list[list[str]] = []
             restarted = {"v": False}
@@ -5232,6 +5283,334 @@ class CarPlayUxFlowTests(unittest.TestCase):
         srv = KoveClusterServer()
         self.assertFalse(srv.is_heartbeat_connected())
         self.assertFalse(srv.send_handshake_refresh())
+
+    def test_system_metrics_sampler_and_web_display(self) -> None:
+        from relay.config import WebPortalConfig
+        from relay.state_store import StateStore
+        from relay.web_portal import WebPortalServer, _HTML_PAGE, _SystemMetricsSampler
+
+        for token in ('id="sigSysCpu"', 'id="sigSysTemp"', "function pollSystem(", "setInterval(pollSystem, 5000);"):
+            self.assertIn(token, _HTML_PAGE)
+
+        now = [10.0]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            stat_file = root / "stat"
+            load_file = root / "loadavg"
+            thermal = root / "thermal"
+            (thermal / "thermal_zone0").mkdir(parents=True)
+            (thermal / "thermal_zone1").mkdir(parents=True)
+
+            # First snapshot: total=1000, idle=800 (750 + 50 iowait)
+            stat_file.write_text("cpu  120 0 80 750 50 0 0 0 0 0\n", encoding="utf-8")
+            (thermal / "thermal_zone0" / "temp").write_text("54200\n", encoding="utf-8")
+            (thermal / "thermal_zone1" / "temp").write_text("58750\n", encoding="utf-8")
+            load_file.write_text("1.23 0.95 0.70 1/210 1234\n", encoding="utf-8")
+
+            sampler = _SystemMetricsSampler(
+                stat_path=stat_file,
+                thermal_dir=thermal,
+                loadavg_path=load_file,
+                clock=lambda: now[0],
+            )
+            store = StateStore(str(root / "state.json"))
+            portal = WebPortalServer(
+                WebPortalConfig(bind_host="127.0.0.1", port=0),
+                store,
+                get_runtime_status=lambda: {"video_pipeline": {"backend": "ffmpeg_x264"}},
+                system_sampler=sampler,
+            )
+            portal.start()
+            try:
+                # Advance counters: delta total=200, delta idle=50 -> busy=150 -> 75.0%
+                now[0] = 11.0
+                stat_file.write_text("cpu  230 0 120 790 60 0 0 0 0 0\n", encoding="utf-8")
+                with urllib.request.urlopen(f"http://127.0.0.1:{portal.port}/api/status", timeout=2.0) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(body["system"]["cpu_pct"], 75.0)
+                self.assertEqual(body["system"]["temp_c"], 58.8)
+                self.assertEqual(body["system"]["load_1m"], 1.23)
+
+                # Within min_interval_s (0.25s), cpu_pct stays cached
+                now[0] = 11.1
+                stat_file.write_text("cpu  230 0 120 890 60 0 0 0 0 0\n", encoding="utf-8")
+                cached = sampler.sample()
+                self.assertEqual(cached["cpu_pct"], 75.0)
+            finally:
+                portal.stop()
+
+    def test_easyconn_ecbtp_and_pxc_protocol_and_gst_pipeline(self) -> None:
+        from relay.config import ClusterConfig
+        from relay.easyconn_cluster import (
+            AUX_CONFIG_CAPTURE,
+            AUX_DATA_NEXT,
+            AUX_DATA_START,
+            CMD_CHANNEL_CONTROL,
+            CMD_CHANNEL_DATA,
+            CMD_CLIENT_INFO,
+            CMD_ENABLE_HUD_TO_CAR,
+            CMD_PROBE,
+            CMD_PROBE_ACK,
+            ECBTP_CMD_CLIENT_INFO,
+            ECBTP_CMD_NOTIFY_CAR_NET_INFO,
+            ECBTP_CMD_REQUEST_BUILD_NET,
+            EasyConnClusterServer,
+            EasyConnIdentity,
+            EasyConnProtocol,
+            EcBtpFrameAssembler,
+            EcBtpProtocol,
+            discover_bike_gateways,
+        )
+        from relay.video_pipeline import RkMppVideoPipeline
+
+        # 1. EC-BTP framing & 20-byte chunk reassembly
+        cinfo = EcBtpProtocol.client_info_frame("test-box-id", 1)
+        bnet = EcBtpProtocol.request_build_net_frame()
+        asm = EcBtpFrameAssembler()
+        frames = []
+        stream = b"\x99\x88" + cinfo + bnet
+        for i in range(0, len(stream), 20):
+            frames.extend(asm.append(stream[i : i + 20]))
+        self.assertEqual([cmd for cmd, _ in frames], [ECBTP_CMD_CLIENT_INFO, ECBTP_CMD_REQUEST_BUILD_NET])
+        parsed_ci = json.loads(frames[0][1].decode("utf-8"))
+        self.assertEqual(parsed_ci["phoneType"], 1)
+        self.assertEqual(len(parsed_ci["phoneID"]), 32)
+
+        # 2. EC-BTP build-net reply, 0x53 IP extraction, and QR parser
+        bn_reply = EcBtpProtocol.parse_build_net_reply(
+            json.dumps({"status": 1, "carNetDeviceInfo": {"ssid": "KY_171FF0", "pwd": "88888888", "mode": 0}}).encode()
+        )
+        assert bn_reply is not None
+        self.assertEqual(bn_reply["status"], 1)
+        self.assertEqual(bn_reply["ssid"], "KY_171FF0")
+        self.assertFalse(bn_reply["wifi_direct"])
+
+        ip53 = EcBtpProtocol.parse_dash_ip_from_0x53(
+            json.dumps({"data": [{"name": "lo", "ip": "127.0.0.1"}, {"name": "wlan0", "ip": "192.168.13.1"}]}).encode()
+        )
+        self.assertEqual(ip53, "192.168.13.1")
+        qr = EcBtpProtocol.parse_easyconn_qr("https://example/?ssid=DIRECT-EC-12&pwd=12345678&action=8")
+        assert qr is not None
+        self.assertTrue(qr["wifi_direct"])
+
+        # 3. RSA-1024 raw HUID signing matches Java RSA/ECB/PKCS1Padding ENCRYPT_MODE with private key
+        ident = EasyConnIdentity.generate("unit-test-id")
+        huid = "CARBITJ60686056F8C"
+        sig = ident.sign_raw_huid(huid)
+        self.assertEqual(len(sig), 128)
+        recovered = pow(int.from_bytes(sig, "big"), 65537, ident._n).to_bytes(128, "big")
+        self.assertTrue(recovered.startswith(b"\x00\x01"))
+        self.assertTrue(recovered.endswith(b"\x00" + huid.encode("utf-8")))
+
+        # 4. Route discovery reads Linux /proc/net/route format
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rt = Path(tmpdir) / "route"
+            rt.write_text(
+                "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+                "wlan_bike\t00000000\t010DA8C0\t0003\t0\t0\t100\t00000000\n"
+                "wlan_phone\t00000000\t0132A8C0\t0003\t0\t0\t100\t00000000\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(discover_bike_gateways(str(rt)), ["192.168.13.1"])
+
+        # 5. Timestamp-free GStreamer RKMPP videobox ladder (avoids compositor PTS crash and sink caps back-prop):
+        #    rga_i420_box -> rga_nv12_conv_box -> scale_i420_box -> ffmpeg_x264 (after 2 failures on final stage)
+        pipe_450 = RkMppVideoPipeline(ClusterConfig(viewport_top=78, viewport_height=484), lambda _d, _k: None, backend_mode="gstreamer")
+        cmd_0 = " ".join(pipe_450._build_command("gstreamer"))
+        self.assertIn("fdsrc fd=0 ! h264parse", cmd_0)
+        self.assertNotIn("compositor", cmd_0)
+        self.assertNotIn("is-live", cmd_0)
+        self.assertIn("mppvideodec format=I420 width=1280 height=484 ! videobox top=-78 bottom=-78 fill=0", cmd_0)
+        self.assertIn("header-mode=each-idr", cmd_0)
+        self.assertNotIn("rgaconvert", cmd_0)
+        self.assertEqual(pipe_450.get_stats()["gst_mode"], "rga_i420_box")
+
+        with pipe_450._lock:
+            pipe_450._record_hw_failure_locked("exited rc=1")
+        self.assertEqual(pipe_450.resolved_backend, "gstreamer")
+        self.assertEqual(pipe_450.get_stats()["gst_mode"], "rga_nv12_conv_box")
+        cmd_1 = " ".join(pipe_450._build_command("gstreamer"))
+        self.assertIn("mppvideodec format=NV12 width=1280 height=484 ! videoconvert ! video/x-raw,format=I420 ! videobox top=-78 bottom=-78 fill=0", cmd_1)
+        self.assertNotIn("format=I420,width=1280", cmd_1)
+
+        with pipe_450._lock:
+            pipe_450._record_hw_failure_locked("exited rc=1")
+        self.assertEqual(pipe_450.resolved_backend, "gstreamer")
+        self.assertEqual(pipe_450.get_stats()["gst_mode"], "scale_i420_box")
+        cmd_2 = " ".join(pipe_450._build_command("gstreamer"))
+        self.assertIn("mppvideodec ! videoscale ! videoconvert ! video/x-raw,format=I420,width=1280,height=484 ! videobox top=-78 bottom=-78 fill=0", cmd_2)
+
+        with pipe_450._lock:
+            pipe_450._record_hw_failure_locked("exited rc=1")
+        self.assertEqual(pipe_450.resolved_backend, "gstreamer")
+        with pipe_450._lock:
+            pipe_450._record_hw_failure_locked("exited rc=1")
+        self.assertEqual(pipe_450.resolved_backend, "ffmpeg_x264")
+
+        pipe_full = RkMppVideoPipeline(ClusterConfig(viewport_top=0, viewport_height=640), lambda _d, _k: None, backend_mode="gstreamer")
+        cmd_full = " ".join(pipe_full._build_command("gstreamer"))
+        self.assertNotIn("compositor", cmd_full)
+        self.assertNotIn("videobox", cmd_full)
+        self.assertIn("mppvideodec format=NV12 width=1280 height=640 ! mpph264enc", cmd_full)
+        self.assertEqual(pipe_full.get_stats()["gst_mode"], "direct")
+
+        # Odd 65/65px EasyConn perf borders snap cleanly to even 64/64px (vh=512) for YUV420/I420 chroma safety
+        pipe_perf = RkMppVideoPipeline(ClusterConfig(viewport_top=65, viewport_height=510), lambda _d, _k: None, backend_mode="gstreamer")
+        cmd_perf_gst = " ".join(pipe_perf._build_command("gstreamer"))
+        self.assertIn("mppvideodec format=I420 width=1280 height=512 ! videobox top=-64 bottom=-64 fill=0", cmd_perf_gst)
+        cmd_perf_x264 = " ".join(pipe_perf._build_command("ffmpeg_x264"))
+        self.assertIn("scale=1280:512:flags=bilinear,format=yuv420p,pad=1280:640:0:64:black", cmd_perf_x264)
+
+        from relay.web_portal import _HTML_PAGE
+        self.assertIn('id="easyconnBorderRow"', _HTML_PAGE)
+        self.assertIn('id="border_top"', _HTML_PAGE)
+        self.assertIn('id="border_bottom"', _HTML_PAGE)
+        self.assertIn("setBorderPreset(65,65)", _HTML_PAGE)
+        self.assertIn("kove_450rr_perf: { cluster_protocol:'easyconn',    viewport_top:65, viewport_height:510 }", _HTML_PAGE)
+        self.assertIn('<option value="kove_450rr_kove">凯越450RR 凯越机车</option>', _HTML_PAGE)
+        self.assertNotIn("kove_450rr_iom2", _HTML_PAGE)
+        self.assertNotIn("kove_625x", _HTML_PAGE)
+        self.assertNotIn('value="yunmo"', _HTML_PAGE)
+        self.assertNotIn('value="generic_6key"', _HTML_PAGE)
+
+        # 6. Full local loopback EasyConn PXC server handshake (10930 probe -> 10922 C2P -> 10921 aux -> 10920 pull)
+        probe_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe_srv.bind(("127.0.0.1", 0))
+        probe_srv.listen(2)
+        probe_port = probe_srv.getsockname()[1]
+
+        def _free_port() -> int:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            p = s.getsockname()[1]
+            s.close()
+            return p
+
+        cport, mport, vport = _free_port(), _free_port(), _free_port()
+        ec = EasyConnClusterServer(
+            ClusterConfig(bind_host="127.0.0.1"),
+            identity_path=None,
+            probe_port=probe_port,
+            control_port=cport,
+            media_port=mport,
+            video_port=vport,
+            hinted_ip="127.0.0.1",
+        )
+        ec.start()
+        try:
+            probe_srv.settimeout(4.0)
+            psock, _ = probe_srv.accept()
+            cmd, _id, payload = EasyConnProtocol.read_control(psock)
+            self.assertEqual(cmd, CMD_PROBE)
+            self.assertIn("easyride", payload.decode("utf-8"))
+            psock.sendall(EasyConnProtocol.encode_control(CMD_PROBE_ACK, 0, b'{"status":true}'))
+            psock.close()
+
+            # Connect C2P 10922, media aux 10921, video 10920
+            ctrl = socket.create_connection(("127.0.0.1", cport), timeout=3.0)
+            ctrl.sendall(EasyConnProtocol.encode_control(CMD_CHANNEL_CONTROL, 1))
+            r_cmd, _, _ = EasyConnProtocol.read_control(ctrl)
+            self.assertEqual(r_cmd, CMD_CHANNEL_CONTROL + 1)
+            ctrl.sendall(EasyConnProtocol.encode_control(CMD_CLIENT_INFO, 2, json.dumps({"HUID": huid}).encode()))
+            r_cmd, _, r_pay = EasyConnProtocol.read_control(ctrl)
+            self.assertEqual(r_cmd, CMD_CLIENT_INFO + 1)
+            r_obj = json.loads(r_pay.decode("utf-8"))
+            self.assertIn("encryptedHUID", r_obj)
+            # Ensure 0x10040 gets immediate ACK
+            ctrl.sendall(EasyConnProtocol.encode_control(CMD_ENABLE_HUD_TO_CAR, 3))
+            r_cmd, _, _ = EasyConnProtocol.read_control(ctrl)
+            self.assertEqual(r_cmd, CMD_ENABLE_HUD_TO_CAR + 1)
+
+            vid = socket.create_connection(("127.0.0.1", vport), timeout=3.0)
+            cap_req = struct.pack("<HHII", 800, 352, 25, 2)
+            vid.sendall(EasyConnProtocol.encode_aux(AUX_CONFIG_CAPTURE, 1, cap_req))
+            acmd, _, apay = EasyConnProtocol.read_aux(vid)
+            self.assertEqual(acmd, AUX_CONFIG_CAPTURE + 1)
+            self.assertEqual(struct.unpack("<IHH", apay), (2, 800, 352))
+            vid.sendall(EasyConnProtocol.encode_aux(AUX_DATA_START, 2))
+            acmd, _, _ = EasyConnProtocol.read_aux(vid)
+            self.assertEqual(acmd, AUX_DATA_START + 1)
+
+            # Empty queue returns 4 zero bytes
+            vid.sendall(EasyConnProtocol.encode_aux(AUX_DATA_NEXT, 3))
+            self.assertEqual(vid.recv(4), b"\x00\x00\x00\x00")
+
+            # Push an Annex-B IDR and verify pull delivery
+            sample_idr = b"\x00\x00\x00\x01\x65\x88\x84\x00\x10"
+            ec.enqueue_h264_frame(sample_idr, True)
+            vid.sendall(EasyConnProtocol.encode_aux(AUX_DATA_NEXT, 4))
+            pkt_len = struct.unpack("<I", vid.recv(4))[0]
+            self.assertEqual(pkt_len, len(sample_idr))
+            self.assertEqual(vid.recv(pkt_len), sample_idr)
+
+            ctrl.close()
+            vid.close()
+        finally:
+            ec.stop()
+            probe_srv.close()
+
+    def test_easyconn_ble_candidate_selection_and_gatt_handles(self) -> None:
+        from relay.easyconn_ble import (
+            ECBTP_ADV_UUID_FFF0,
+            ECBTP_SERVICE_UUID_B360,
+            ECBTP_SERVICE_UUID_B364_SCRAMBLED,
+            ECBTP_WRITE_UUID_B362,
+            choose_easyconn_gatt_handles,
+            clock_string_reply_frame,
+            is_easyconn_ble_name,
+            is_known_non_projection_ble_name,
+            select_easyconn_ble_candidate,
+        )
+        from relay.easyconn_cluster import ECBTP_CMD_CLOCK_STRING, EcBtpFrameAssembler
+
+        # Name filters
+        self.assertTrue(is_easyconn_ble_name("KY171FF0"))
+        self.assertTrue(is_easyconn_ble_name("EasyConn-Test"))
+        self.assertFalse(is_easyconn_ble_name("KY_88B902_BLE"))
+        self.assertTrue(is_known_non_projection_ble_name("LIFAN10-FDA1"))
+        self.assertTrue(is_known_non_projection_ble_name("FSC-CARKIT"))
+
+        # Reject ThinkerRide-only, LIFAN generic UUID, and cooled-down devices; pick Mandao 1 B360
+        devs = [
+            {"address": "11:22:33:44:55:01", "name": "CQKY_1234", "rssi": -40, "uuids": ["0000e0ff-3c17-d293-8e48-14fe2e4da212"]},
+            {"address": "11:22:33:44:55:02", "name": "LIFAN10-FDA1", "rssi": -45, "uuids": [ECBTP_ADV_UUID_FFF0]},
+            {"address": "11:22:33:44:55:03", "name": "KY171FF0", "rssi": -65, "uuids": [ECBTP_SERVICE_UUID_B360]},
+            {"address": "11:22:33:44:55:04", "name": "KY171FF9", "rssi": -50, "uuids": [ECBTP_SERVICE_UUID_B360]},
+        ]
+        chosen = select_easyconn_ble_candidate(
+            devs,
+            cooldown_until={"11:22:33:44:55:04": 100.0},
+            now_s=50.0,
+        )
+        assert chosen is not None
+        self.assertEqual(chosen["address"], "11:22:33:44:55:03")
+
+        # GATT handle selection prefers B360 + B362 write handle
+        sel = choose_easyconn_gatt_handles(
+            [(0x0010, 0x0020, ECBTP_SERVICE_UUID_B360)],
+            {
+                ECBTP_SERVICE_UUID_B360: [
+                    (0x0011, 0x10, 0x0012, "0000b361-d6d8-c7ec-bdf0-eab1bfc6bcbc"),
+                    (0x0014, 0x0C, 0x0015, ECBTP_WRITE_UUID_B362),
+                ]
+            },
+        )
+        self.assertEqual(sel["error"], "")
+        self.assertEqual(sel["write_handle"], 0x0015)
+        self.assertEqual(sel["notify_handle"], 0x0012)
+        self.assertFalse(sel["using_ed_hud"])
+
+        # Scrambled b364 returns explicit non-crash error
+        scr = choose_easyconn_gatt_handles([(0x0010, 0x0020, ECBTP_SERVICE_UUID_B364_SCRAMBLED)], {})
+        self.assertEqual(scr["error"], "scrambled_b364")
+
+        # Clock string reply parses cleanly via EcBtpFrameAssembler
+        asm = EcBtpFrameAssembler()
+        clk_frames = asm.append(clock_string_reply_frame(1700000000.5))
+        self.assertEqual(len(clk_frames), 1)
+        self.assertEqual(clk_frames[0][0], ECBTP_CMD_CLOCK_STRING)
+        self.assertRegex(clk_frames[0][1].decode("ascii"), r"^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2}:\d{3}$")
 
 
 if __name__ == "__main__":

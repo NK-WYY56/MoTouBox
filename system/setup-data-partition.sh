@@ -22,7 +22,7 @@ fi
 mkdir -p /data/persist
 
 # Seed current persistent user configs & relay code into /data/persist
-for p in /var/lib/siqi /var/lib/bluetooth /etc/wpa_supplicant/wpa_supplicant.conf /etc/hostapd/hostapd.conf /etc/bluetooth/main.conf /opt/siqi-relay; do
+for p in /var/lib/siqi /var/lib/bluetooth /etc/wpa_supplicant/wpa_supplicant.conf /etc/hostapd/hostapd-siqi.conf /etc/hostapd/hostapd.conf /etc/bluetooth/main.conf /opt/siqi-relay; do
   if [ -e "$p" ]; then
     rel="${p#/}"
     mkdir -p "/data/persist/$(dirname "$rel")"
