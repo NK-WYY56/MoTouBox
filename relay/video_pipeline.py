@@ -754,13 +754,13 @@ class RkMppVideoPipeline:
                             need_phone_idr = True
                 self._chunks_since_spawn += 1
                 if (
-                    self._chunks_since_spawn == 15
+                    self._chunks_since_spawn == 5
                     and self._out_frames == 0
                     and not self._stall_idr_requested
                 ):
                     self._stall_idr_requested = True
                     need_phone_idr = True
-                    logger.warning("VideoPipeline fed 15 chunks with 0 output frames -> requesting fresh phone IDR")
+                    logger.warning("VideoPipeline fed 5 chunks with 0 output frames -> requesting fresh phone IDR")
                 elif self._chunks_since_spawn == 45 and self._out_frames == 0:
                     logger.warning(
                         "VideoPipeline still 0 output frames after 45 chunks (last_error=%s) -> auto-restarting with cached IDR",

@@ -74,6 +74,20 @@ install -m 0644 "$SCRIPT_DIR/siqi-bt-hci.service" /etc/systemd/system/siqi-bt-hc
 install -m 0644 "$SCRIPT_DIR/siqi-relay.service" /etc/systemd/system/siqi-relay.service
 
 echo "[6/7] Configuring Avahi mDNS announcement for CarLife / AirPlay discovery..."
+if [[ -f /etc/avahi/avahi-daemon.conf ]]; then
+  sed -i -E 's/^#?\s*use-ipv4=.*/use-ipv4=yes/' /etc/avahi/avahi-daemon.conf
+  sed -i -E 's/^#?\s*use-ipv6=.*/use-ipv6=no/' /etc/avahi/avahi-daemon.conf
+  if grep -qE '^#?\s*allow-interfaces=' /etc/avahi/avahi-daemon.conf; then
+    sed -i -E 's/^#?\s*allow-interfaces=.*/allow-interfaces=wlan_phone/' /etc/avahi/avahi-daemon.conf
+  else
+    sed -i '/^\[server\]/a allow-interfaces=wlan_phone' /etc/avahi/avahi-daemon.conf
+  fi
+  if grep -qE '^#?\s*publish-aaaa-on-ipv4=' /etc/avahi/avahi-daemon.conf; then
+    sed -i -E 's/^#?\s*publish-aaaa-on-ipv4=.*/publish-aaaa-on-ipv4=no/' /etc/avahi/avahi-daemon.conf
+  else
+    sed -i '/^\[publish\]/a publish-aaaa-on-ipv4=no' /etc/avahi/avahi-daemon.conf
+  fi
+fi
 mkdir -p /etc/avahi/services
 cat > /etc/avahi/services/siqi-carplay.service <<'EOF'
 <?xml version="1.0" standalone='no'?>

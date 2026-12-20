@@ -428,7 +428,100 @@ class EasyConnBleProvisioner:
                 self._wake_evt.wait(3.0)
                 self._wake_evt.clear()
 
+    def _scan_via_bluez_dbus(self, timeout_s: float = 8.0) -> tuple[bool, Optional[dict[str, Any]]]:
+        """Run active BlueZ D-Bus LE discovery (Transport='le') so real EasyConn BLE ads are actually received."""
+        try:
+            import dbus
+        except ImportError:
+            return False, None
+
+        adapter_path = f"/org/bluez/{self._adapter_name}"
+        pbus: Any = None
+        adapter: Any = None
+        started = False
+        try:
+            pbus = dbus.SystemBus(private=True)
+            if hasattr(pbus, "set_exit_on_disconnect"):
+                try:
+                    pbus.set_exit_on_disconnect(False)
+                except Exception:
+                    pass
+            adapter = dbus.Interface(pbus.get_object("org.bluez", adapter_path), "org.bluez.Adapter1")
+            om = dbus.Interface(pbus.get_object("org.bluez", "/"), "org.freedesktop.DBus.ObjectManager")
+            try:
+                adapter.SetDiscoveryFilter({"Transport": dbus.String("le")})
+            except Exception:
+                pass
+            try:
+                adapter.StartDiscovery()
+                started = True
+            except Exception as exc:
+                if "InProgress" not in str(exc):
+                    logger.debug("EasyConn BLE StartDiscovery unavailable (%s); falling back to passive HCI", exc)
+                    return False, None
+
+            with self._lock:
+                self._scanning = True
+                self._status_text = "正在蓝牙扫描亿联仪表..."
+
+            deadline = time.monotonic() + timeout_s
+            while self._should_run() and time.monotonic() < deadline:
+                objs = om.GetManagedObjects()
+                devs: list[dict[str, Any]] = []
+                for path, ifaces in objs.items():
+                    if not str(path).startswith(adapter_path + "/dev_"):
+                        continue
+                    props = ifaces.get("org.bluez.Device1")
+                    if not props or props.get("Paired"):
+                        continue
+                    devs.append(
+                        {
+                            "address": str(props.get("Address", "")),
+                            "name": str(props.get("Name", "") or props.get("Alias", "")),
+                            "addr_type": str(props.get("AddressType", "public") or "public"),
+                            "rssi": int(props.get("RSSI", -127)),
+                            "uuids": [str(u).lower() for u in (props.get("UUIDs") or ())],
+                            "source": "bluez_le",
+                        }
+                    )
+                cand = select_easyconn_ble_candidate(
+                    devs,
+                    saved_mac=self._saved_mac,
+                    cooldown_until=self._cooldowns,
+                    now_s=time.monotonic(),
+                )
+                if cand is not None:
+                    logger.info(
+                        "EasyConn BLE discovered candidate: %s [%s] rssi=%s uuids=%s",
+                        cand.get("name") or "(unnamed)",
+                        cand.get("address"),
+                        cand.get("rssi"),
+                        cand.get("uuids"),
+                    )
+                    return True, cand
+                time.sleep(0.4)
+            return True, None
+        except Exception as exc:
+            logger.debug("EasyConn BLE D-Bus scan error (%s)", exc)
+            return False, None
+        finally:
+            if started and adapter is not None:
+                try:
+                    adapter.StopDiscovery()
+                except Exception:
+                    pass
+            if pbus is not None:
+                try:
+                    pbus.close()
+                except Exception:
+                    pass
+            with self._lock:
+                self._scanning = False
+
     def _scan_for_candidate(self, timeout_s: float = 8.0) -> Optional[dict[str, Any]]:
+        dbus_ok, cand = self._scan_via_bluez_dbus(timeout_s=timeout_s)
+        if dbus_ok:
+            return cand
         scanner = _PassiveHciLeObserver(dev_id=self._adapter_index())
         if not scanner.start():
             with self._lock:

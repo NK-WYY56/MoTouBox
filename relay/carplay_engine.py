@@ -1044,8 +1044,10 @@ class CarPlayInfoBuilder:
 
     @staticmethod
     def features(audio_enabled: bool) -> int:
+        # Keep bit 26 (0x04000000, MFiSAP auth) set even when audio is disabled; clearing it causes
+        # iOS 15/16 APEndpointDescriptionAirPlay to fail authentication with -71754 right after Pair-Verify.
         base = 0x615653AEE2
-        return base if audio_enabled else (base & ~0x10004540A00)
+        return base if audio_enabled else (base & ~0x10000540A00)
 
     @staticmethod
     def sanitized_fps(fps: int) -> int:
@@ -1411,6 +1413,11 @@ class CarPlayMediaSession:
         with self._lock:
             return self._video_sock is not None
 
+    @property
+    def has_video_stream(self) -> bool:
+        with self._lock:
+            return self._video_srv is not None or self._video_sock is not None
+
     def setup(self, body: bytes) -> bytes:
         values = plistlib.loads(body)
         if not isinstance(values, dict):
@@ -1517,12 +1524,31 @@ class CarPlayMediaSession:
                 name="CarPlayEventAccept",
                 daemon=True,
             ).start()
+            proposed = values.get("features")
+            proposed_list = [str(f) for f in proposed] if isinstance(proposed, list) else None
+            enabled_features: list[str] = ["viewAreas"]
+            if proposed_list is None or "iAPChannel" in proposed_list:
+                enabled_features.insert(0, "iAPChannel")
+            if (
+                self._config is not None
+                and self._config.corner_masks
+                and proposed_list is not None
+                and "cornerMasks" in proposed_list
+            ):
+                enabled_features.append("cornerMasks")
             response = {
                 "eventPort": eport,
                 "timingPort": self._timing.port,
-                "enabledFeatures": ["iAPChannel", "viewAreas"],
+                "enabledFeatures": enabled_features,
             }
-            logger.info("CarPlay event/timing ready on %d/%d", eport, self._timing.port)
+            logger.info(
+                "CarPlay event/timing ready on %d/%d (keys=%s proposed=%s enabled=%s)",
+                eport,
+                self._timing.port,
+                sorted(str(k) for k in values.keys()),
+                proposed_list,
+                enabled_features,
+            )
         return plistlib.dumps(response, fmt=plistlib.FMT_BINARY)
 
     def teardown(self, body: bytes) -> bool:
@@ -1569,6 +1595,25 @@ class CarPlayMediaSession:
         if sent:
             logger.info("Sent CarPlay requestUI command to iPhone")
         return sent
+
+    def request_screen_ui(self) -> bool:
+        """Release main screen ownership (Untake) and request CarPlay UI (needed on iOS 15/16)."""
+        if not self.has_event_channel:
+            return False
+        untake = self._send_command(
+            {
+                "type": "changeModes",
+                "params": {
+                    "resources": [
+                        {"resourceID": 1, "transferType": 2},
+                    ]
+                },
+            }
+        )
+        ui = self._send_command({"type": "requestUI"})
+        if untake or ui:
+            logger.info("Sent iOS 15/16 screen Untake + requestUI to iPhone")
+        return untake or ui
 
     def send_iap_message(self, data: bytes, timeout_s: float = 5.0) -> bool:
         """Send raw iAP2 link bytes to iPhone over the encrypted AirPlay event channel."""
@@ -1692,6 +1737,12 @@ class CarPlayMediaSession:
             while not self._closed:
                 data = client.recv(16384)
                 if not data:
+                    if state.cipher is not None and state.media is None:
+                        logger.warning(
+                            "AirPlay RTSP client %s closed right after Pair-Verify before SETUP "
+                            "(on iOS 15/16 this indicates stale cached CarPlay pairing -> Forget Car in Settings > General > CarPlay)",
+                            state.peer_ip,
+                        )
                     break
                 with self._lock:
                     cipher = self._event_cipher
@@ -1761,7 +1812,14 @@ class CarPlayMediaSession:
             pass
 
     def _recover_first_frame(self, client: socket.socket) -> None:
-        for delay in (2.0, 3.0):
+        # Proactively ask for an immediate IDR 0.25s after stream 110 opens so iOS 15/16
+        # never stalls waiting on a missing initial reference picture.
+        time.sleep(0.25)
+        with self._lock:
+            if self._closed or self._video_sock is not client:
+                return
+        self.request_keyframe()
+        for delay in (1.75, 3.0):
             time.sleep(delay)
             with self._lock:
                 if self._closed or self._video_sock is not client or self.video_packets > 0:
@@ -2243,6 +2301,12 @@ class AirPlayCarPlayServer:
                         break
                     continue
                 if not data:
+                    if state.cipher is not None and state.media is None:
+                        logger.warning(
+                            "AirPlay RTSP client %s closed right after Pair-Verify before SETUP "
+                            "(on iOS 15/16 this indicates stale cached CarPlay pairing -> Forget Car in Settings > General > CarPlay)",
+                            state.peer_ip,
+                        )
                     break
                 buf_in = data
                 while True:
@@ -2354,6 +2418,17 @@ class AirPlayCarPlayServer:
             except OSError:
                 pass
             logger.info("AirPlay CarPlay RECORD accepted; streaming active")
+            media_ref = state.media
+
+            def _ios15_screen_wake() -> None:
+                for delay_s in (0.35, 1.45):
+                    time.sleep(delay_s)
+                    if media_ref._closed or state.media is not media_ref:
+                        return
+                    if media_ref.has_event_channel and not media_ref.has_video_stream:
+                        media_ref.request_screen_ui()
+
+            threading.Thread(target=_ios15_screen_wake, name="CarPlayIos15Wake", daemon=True).start()
             return RTSPResponse()
 
         if request.method == "POST" and path == "/feedback":
@@ -2367,7 +2442,10 @@ class AirPlayCarPlayServer:
                     cmd = plistlib.loads(request.body)
                     if isinstance(cmd, dict):
                         ctype = cmd.get("type")
-                        logger.info("CarPlay RTSP /command type=%s", ctype)
+                        if ctype == "modesChanged":
+                            logger.info("CarPlay RTSP /command type=modesChanged params=%s", cmd.get("params"))
+                        else:
+                            logger.info("CarPlay RTSP /command type=%s", ctype)
                         if ctype == "requestUI" and self._on_car_ui_requested is not None:
                             params = cmd.get("params") if isinstance(cmd.get("params"), dict) else {}
                             url = params.get("url")
@@ -2810,6 +2888,8 @@ class IAP2Session:
         self.authenticated = False
         self.identified = False
         self.session_requested = False
+        self._last_start_session_at: float = 0.0
+        self._last_wireless_avail: Optional[int] = None
         self._include_time_update = True
         self._id_retried_minimal = False
         self.sequence = 0x10
@@ -2846,6 +2926,7 @@ class IAP2Session:
         )
         self._send_message(msg)
         self.session_requested = True
+        self._last_start_session_at = time.monotonic()
         logger.info(
             "iAP2 0x4301 StartSession sent -> %s:%d (SSID=%s ch=%d)",
             self.config.advertise_ip,
@@ -2991,7 +3072,36 @@ class IAP2Session:
         if msg.id == 0x4300:
             if not (self.authenticated and self.identified):
                 raise ProtocolError("received 0x4300 before auth/identification")
+            t0: Optional[int] = None
+            t1: Optional[int] = None
+            group_desc: list[str] = []
+            for grp in msg.parameters:
+                try:
+                    nested = IAP2Parameter.parse(grp.value)
+                    ndesc = ",".join(f"p{p.id}={p.value.hex()}" for p in nested)
+                    group_desc.append(f"g{grp.id}{{{ndesc}}}")
+                    val0 = next((p.value[0] for p in nested if p.id == 0 and p.value), None)
+                    if val0 is not None:
+                        if grp.id == 0:
+                            t0 = int(val0)
+                        elif grp.id == 1:
+                            t1 = int(val0)
+                except Exception:
+                    group_desc.append(f"g{grp.id}={grp.value.hex()}")
+            logger.info(
+                "iAP2 0x4300 CarPlay availability: t0=%s t1=%s raw=[%s]",
+                t0,
+                t1,
+                " ".join(group_desc),
+            )
+            prev_t1 = self._last_wireless_avail
+            self._last_wireless_avail = t1
             if self._is_rtsp_connected():
+                return
+            now = time.monotonic()
+            # Debounce duplicate 0x4300 arriving 100ms apart unless wireless availability just flipped 0 -> 1
+            flipped_avail = prev_t1 == 0 and t1 is not None and t1 != 0
+            if self.session_requested and not flipped_avail and (now - self._last_start_session_at) < 0.8:
                 return
             self.send_start_session()
             return
@@ -3500,6 +3610,7 @@ class BluetoothIAP2Server:
         ] = None,
         on_bt_handoff_done: Optional[Callable[[], None]] = None,
         on_bt_reclaim: Optional[Callable[[], None]] = None,
+        on_refresh_avahi: Optional[Callable[[], None]] = None,
         boot_fallback_delay_s: float = 12.0,
     ) -> None:
         self.config = config
@@ -3516,6 +3627,7 @@ class BluetoothIAP2Server:
         self._on_local_time_synced = on_local_time_synced
         self._on_bt_handoff_done = on_bt_handoff_done
         self._on_bt_reclaim = on_bt_reclaim
+        self._on_refresh_avahi = on_refresh_avahi
         self._cluster_ble_mac = ""
         self._boot_fallback_delay_s = max(3.0, float(boot_fallback_delay_s))
 
@@ -3529,6 +3641,7 @@ class BluetoothIAP2Server:
         self._active_rfcomm_devices: set[str] = set()
         self._dialing_devices: set[str] = set()
         self._last_dial_end_s: dict[str, float] = {}
+        self._handoff_recycle_counts: dict[str, int] = {}
         self._active_rfcomm_cancels: list[threading.Event] = []
         self._active_hfp_cancels: dict[str, threading.Event] = {}
         self._hfp_slc_since: dict[str, float] = {}
@@ -5162,9 +5275,10 @@ class BluetoothIAP2Server:
                                         already_conn_counts.pop(path, None)
                                         hfp_skip_next.discard(path)
                                         fail_counts[path] = 0
-                                        # Wait up to 1.05s for iPhone to initiate inbound iAP2 (server) ch 23!
+                                        # Wait briefly (0.30s) for iPhone to initiate inbound iAP2 (server) ch 23;
+                                        # if not yet open, immediately proceed to outbound iAP2-Client over the live ACL.
                                         iap2_opened = False
-                                        for _ in range(7):
+                                        for _ in range(2):
                                             with self._active_rfcomm_lock:
                                                 iap2_opened = bool(self._active_rfcomm_devices)
                                             if iap2_opened or self._is_rtsp_connected():
@@ -5184,7 +5298,7 @@ class BluetoothIAP2Server:
                                                 "iPhone %s HFP bootstrap active -> proceeding to outbound iAP2-Client over live ACL",
                                                 d["alias"],
                                             )
-                                            wait_s = 0.25
+                                            wait_s = 0.05
                                     except Exception as exc:
                                         err_s = self._format_dbus_error(exc)
                                         dial_dt = time.monotonic() - dial_t0
@@ -5501,6 +5615,8 @@ class BluetoothIAP2Server:
                 else:
                     reclaimed_cluster_ble = False
                     self._consecutive_bt_restarts = 0
+                    with self._active_rfcomm_lock:
+                        self._handoff_recycle_counts.clear()
                     if self._is_carlife_connected():
                         carlife_connected_in_cycle = True
                     stuck_acl_since.clear()
@@ -5581,6 +5697,8 @@ class BluetoothIAP2Server:
         self._schedule_bt_persist("iap2_connected", delay_s=2.0)
         self._schedule_bt_cts_read(device_path)
         stalled = False
+        handoff_recycle = False
+        recycle_num = 0
         try:
             send_all(IAP2Packet.PRESENCE)
             time.sleep(0.05)
@@ -5589,6 +5707,7 @@ class BluetoothIAP2Server:
             last_rx_at = started_at
             syn_retries = 0
             last_syn = started_at
+            first_start_sent_at = 0.0
             last_start_retry = 0.0
             start_retries = 0
 
@@ -5604,6 +5723,7 @@ class BluetoothIAP2Server:
                     last_rx_at = now
                     session.feed(chunk)
                     if session.session_requested and last_start_retry == 0.0:
+                        first_start_sent_at = now
                         last_start_retry = now
                         self._consecutive_bt_restarts = 0
                 else:
@@ -5630,8 +5750,32 @@ class BluetoothIAP2Server:
                     elif (
                         session.session_requested
                         and not self._is_rtsp_connected()
-                        and start_retries < 4
-                        and (now - last_start_retry) >= 1.5
+                        and first_start_sent_at > 0.0
+                        and (now - first_start_sent_at) >= 5.5
+                    ):
+                        with self._active_rfcomm_lock:
+                            recycled = self._handoff_recycle_counts.get(device_path, 0)
+                            if recycled < 2:
+                                recycle_num = recycled + 1
+                                self._handoff_recycle_counts[device_path] = recycle_num
+                                handoff_recycle = True
+                        if handoff_recycle:
+                            logger.info(
+                                "iAP2 0x4301 sent %.1fs ago without RTSP (iOS 15/16 Wi-Fi handoff) -> "
+                                "refreshing Avahi mDNS & cycling fresh iAP2 RFCOMM (%d/2)",
+                                now - first_start_sent_at,
+                                recycle_num,
+                            )
+                            break
+                        if start_retries < 8 and (now - last_start_retry) >= 2.5:
+                            start_retries += 1
+                            last_start_retry = now
+                            session.send_start_session()
+                    elif (
+                        session.session_requested
+                        and not self._is_rtsp_connected()
+                        and start_retries < 8
+                        and (now - last_start_retry) >= 2.5
                     ):
                         start_retries += 1
                         last_start_retry = now
@@ -5649,7 +5793,25 @@ class BluetoothIAP2Server:
                     self._active_rfcomm_cancels.remove(cancel_evt)
                 except ValueError:
                     pass
-            if stalled and not self._stop_evt.is_set() and not cancel_evt.is_set():
+            if handoff_recycle and not self._stop_evt.is_set() and not cancel_evt.is_set():
+                def _finish_handoff_recycle() -> None:
+                    if self._is_rtsp_connected() or self._stop_evt.is_set():
+                        return
+                    if self._on_refresh_avahi is not None:
+                        try:
+                            self._on_refresh_avahi()
+                        except Exception as exc:
+                            logger.debug("Avahi refresh during iOS 15 handoff recycle skipped: %s", exc)
+                    if self._stop_evt.wait(0.6) or self._is_rtsp_connected():
+                        return
+                    self._reconnect_evt.set()
+
+                threading.Thread(
+                    target=_finish_handoff_recycle,
+                    name="IAP2HandoffRecycle",
+                    daemon=True,
+                ).start()
+            elif stalled and not self._stop_evt.is_set() and not cancel_evt.is_set():
                 threading.Thread(
                     target=self._recover_stalled_iap2_session,
                     args=(device_path,),
@@ -5926,6 +6088,7 @@ class WirelessCarPlayEngine:
             self.rtsp_server.set_night_mode(self._desired_night_mode)
         self.rtsp_server.set_accept_connections(self._accept_rtsp)
         self.rtsp_server.start()
+        self._ensure_avahi_daemon_conf()
         self._write_avahi_service()
 
         self.bt_server = BluetoothIAP2Server(
@@ -5941,6 +6104,7 @@ class WirelessCarPlayEngine:
             on_local_time_synced=self._on_local_time_synced,
             on_bt_handoff_done=self._on_bt_handoff_done,
             on_bt_reclaim=self._on_bt_reclaim,
+            on_refresh_avahi=self._write_avahi_service,
         )
         self.bt_server.set_cluster_ble_mac(self._cluster_ble_mac)
         self.bt_server.set_bt_reconnect_mode(
@@ -6033,7 +6197,19 @@ class WirelessCarPlayEngine:
     def remove_paired_device(self, address: str) -> bool:
         if self.bt_server is None:
             return False
-        return self.bt_server.remove_paired_device(address)
+        removed = self.bt_server.remove_paired_device(address)
+        if removed and self.credentials is not None:
+            try:
+                remaining_cp = [
+                    d for d in self.bt_server.list_paired_devices()
+                    if classify_paired_device_type(d.get("uuids") or ()) == "carplay"
+                ]
+                if not remaining_cp:
+                    self.credentials.clear_controllers()
+                    logger.info("No paired CarPlay iPhones remain -> cleared cached AirPlay controller keys")
+            except Exception:
+                pass
+        return removed
 
     def set_cluster_ble_mac(self, mac: str) -> None:
         self._cluster_ble_mac = sanitize_cluster_ble_mac(mac)
@@ -6045,10 +6221,8 @@ class WirelessCarPlayEngine:
         if self.bt_server is not None:
             self.bt_server._schedule_bt_persist(reason, delay_s=1.8)
 
-    def is_bt_idle_for_cluster_ble(self) -> bool:
-        """True only when Wireless CarPlay is live and hci0 is free of phone RFCOMM/dial activity."""
-        if not (self.is_video_connected() or self.is_control_connected()):
-            return False
+    def is_bt_free_for_ble_scan(self) -> bool:
+        """True whenever hci0 is not busy with phone BT switching, dialing, or iAP2 RFCOMM."""
         bt = self.bt_server
         if bt is None:
             return True
@@ -6058,6 +6232,12 @@ class WirelessCarPlayEngine:
             if bt._dialing_devices or bt._active_rfcomm_devices:
                 return False
         return True
+
+    def is_bt_idle_for_cluster_ble(self) -> bool:
+        """True only when Wireless CarPlay is live and hci0 is free of phone RFCOMM/dial activity."""
+        if not (self.is_video_connected() or self.is_control_connected()):
+            return False
+        return self.is_bt_free_for_ble_scan()
 
     def disconnect_for_switch(self, target_mode: str, *, preferred_address: Optional[str] = None) -> None:
         """Cleanly tear down the old phone link and immediately start paging the target phone.
@@ -6181,6 +6361,124 @@ class WirelessCarPlayEngine:
         logger.info("CarPlay OEM KOVE icon tapped (requestUI) -> returning to Motou Box Launcher UI")
         if self._on_car_ui_requested:
             self._on_car_ui_requested()
+
+    @staticmethod
+    def patch_avahi_daemon_conf_text(text: str, *, allow_interface: Optional[str] = "wlan_phone") -> str:
+        """Return updated avahi-daemon.conf content enforcing IPv4-only on phone AP interface.
+
+        Publishing IPv6 link-local AAAA records (use-ipv6=yes) or leaking _airplay._tcp onto
+        wlan_bike causes iOS 15/16 Wireless CarPlay to attempt IPv6 TCP :7000 (rejected by our
+        IPv4-only RTSP/media sockets) or resolve stale addresses across home/cluster Wi-Fi.
+        """
+        lines = text.splitlines()
+        out: list[str] = []
+        section = ""
+        saw_server = False
+        saw_publish = False
+        has_ipv4 = False
+        has_ipv6 = False
+        has_allow = False
+        has_pub_aaaa = False
+
+        def _flush_server_missing() -> None:
+            nonlocal has_ipv4, has_ipv6, has_allow
+            if not has_ipv4:
+                out.append("use-ipv4=yes")
+                has_ipv4 = True
+            if not has_ipv6:
+                out.append("use-ipv6=no")
+                has_ipv6 = True
+            if allow_interface and not has_allow:
+                out.append(f"allow-interfaces={allow_interface}")
+                has_allow = True
+
+        def _flush_publish_missing() -> None:
+            nonlocal has_pub_aaaa
+            if not has_pub_aaaa:
+                out.append("publish-aaaa-on-ipv4=no")
+                has_pub_aaaa = True
+
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                if section == "[server]":
+                    _flush_server_missing()
+                elif section == "[publish]":
+                    _flush_publish_missing()
+                section = stripped.lower()
+                if section == "[server]":
+                    saw_server = True
+                elif section == "[publish]":
+                    saw_publish = True
+                out.append(line)
+                continue
+            low = stripped.lower()
+            if section == "[server]":
+                if re.match(r"^#?\s*use-ipv4\s*=", low):
+                    if not has_ipv4:
+                        out.append("use-ipv4=yes")
+                        has_ipv4 = True
+                    continue
+                if re.match(r"^#?\s*use-ipv6\s*=", low):
+                    if not has_ipv6:
+                        out.append("use-ipv6=no")
+                        has_ipv6 = True
+                    continue
+                if allow_interface and re.match(r"^#?\s*allow-interfaces\s*=", low):
+                    if not has_allow:
+                        out.append(f"allow-interfaces={allow_interface}")
+                        has_allow = True
+                    continue
+            elif section == "[publish]":
+                if re.match(r"^#?\s*publish-aaaa-on-ipv4\s*=", low):
+                    if not has_pub_aaaa:
+                        out.append("publish-aaaa-on-ipv4=no")
+                        has_pub_aaaa = True
+                    continue
+            out.append(line)
+
+        if section == "[server]":
+            _flush_server_missing()
+        elif section == "[publish]":
+            _flush_publish_missing()
+        if not saw_server:
+            out.append("[server]")
+            _flush_server_missing()
+        if not saw_publish:
+            out.append("[publish]")
+            _flush_publish_missing()
+
+        return "\n".join(out) + "\n"
+
+    def _ensure_avahi_daemon_conf(self) -> None:
+        if sys.platform != "linux":
+            return
+        if not self.config.avahi_service_file or not str(self.config.avahi_service_file).startswith("/etc/avahi/"):
+            return
+        conf_path = Path("/etc/avahi/avahi-daemon.conf")
+        if not conf_path.exists():
+            return
+        allow_iface = "wlan_phone" if Path("/sys/class/net/wlan_phone").exists() else None
+        try:
+            old_text = conf_path.read_text(encoding="utf-8")
+            new_text = self.patch_avahi_daemon_conf_text(old_text, allow_interface=allow_iface)
+            if new_text == old_text:
+                return
+            atomic_write_text(conf_path, new_text, mode=0o644)
+            sync_file_to_overlay_lower(conf_path)
+            logger.info(
+                "Updated /etc/avahi/avahi-daemon.conf (use-ipv6=no, allow-interfaces=%s) -> restarting avahi-daemon",
+                allow_iface or "all",
+            )
+            subprocess.run(
+                ["systemctl", "restart", "avahi-daemon"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=6.0,
+                check=False,
+            )
+        except Exception as exc:
+            logger.warning("Unable to update /etc/avahi/avahi-daemon.conf: %s", exc)
 
     def _write_avahi_service(self) -> None:
         if not self.config.avahi_service_file or self.credentials is None:

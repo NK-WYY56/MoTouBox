@@ -687,13 +687,17 @@ class SiQiZero3WDaemon:
     def _sync_cluster_ble_gate(self) -> None:
         st = self.state_store.snapshot()
         bt_idle = (not self.carlife.is_connected()) and self.carplay_engine.is_bt_idle_for_cluster_ble()
+        bt_free_fn = getattr(self.carplay_engine, "is_bt_free_for_ble_scan", None)
+        bt_free = bool(bt_free_fn()) if callable(bt_free_fn) else True
         proto = getattr(self, "_cluster_protocol", st.cluster_protocol)
         is_ec = proto == "easyconn"
         self.cluster_ble_navi.set_allowed(st.cluster_ble_navi_enabled and (not is_ec) and bt_idle)
         ec_ble = getattr(self, "easyconn_ble", None)
         if ec_ble is not None:
             ec_ble.set_enabled(is_ec)
-            ec_ble.set_allowed(is_ec and bt_idle)
+            # EasyConn BLE wake MUST run in standby, CarPlay, AND CarLife whenever hci0 is free
+            # (otherwise Android phones or cold-boot before phone connect can never wake the cluster AP).
+            ec_ble.set_allowed(is_ec and bt_free)
 
     def _reclaim_bt_from_cluster_ble(self) -> None:
         self.cluster_ble_navi.release_sync(timeout_s=1.5)
@@ -1634,6 +1638,7 @@ class SiQiZero3WDaemon:
         self.carplay.start()
         self.carplay_engine.start()
         self.cluster_ble_navi.start()
+        self._sync_cluster_ble_gate()
         self.easyconn_ble.start()
         self.web_portal.start()
         self._launcher_thread = threading.Thread(

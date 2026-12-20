@@ -3584,7 +3584,8 @@ class CarPlayUxFlowTests(unittest.TestCase):
         self.assertIn("Bluetooth iAP2 handshake %s stalled %.1fs", ce_src)
         self.assertIn("chunk_limit = 256 if total > 256 else total", ce_src)
         self.assertIn("self._cancel_hfp_device(device_path)", ce_src)
-        self.assertIn("for _ in range(7):", ce_src)
+        self.assertIn("for _ in range(2):", ce_src)
+        self.assertIn("def is_bt_free_for_ble_scan(self) -> bool:", ce_src)
         self.assertIn('15.0 if d["connected"] else 22.0', ce_src)
 
         # 5. Opt #3a: Launcher prewarm_all_cache matches _render_state_key (idle + connected CarPlay/CarLife)
@@ -5536,13 +5537,20 @@ class CarPlayUxFlowTests(unittest.TestCase):
             vid.sendall(EasyConnProtocol.encode_aux(AUX_DATA_NEXT, 3))
             self.assertEqual(vid.recv(4), b"\x00\x00\x00\x00")
 
-            # Push an Annex-B IDR and verify pull delivery
+            # Push an Annex-B IDR (4-byte start code) and a libx264 P-frame (3-byte start code)
             sample_idr = b"\x00\x00\x00\x01\x65\x88\x84\x00\x10"
             ec.enqueue_h264_frame(sample_idr, True)
             vid.sendall(EasyConnProtocol.encode_aux(AUX_DATA_NEXT, 4))
             pkt_len = struct.unpack("<I", vid.recv(4))[0]
             self.assertEqual(pkt_len, len(sample_idr))
             self.assertEqual(vid.recv(pkt_len), sample_idr)
+
+            sample_p3 = b"\x00\x00\x01\x41\x9a\x00\x03\x85"
+            ec.enqueue_h264_frame(sample_p3, False)
+            vid.sendall(EasyConnProtocol.encode_aux(AUX_DATA_NEXT, 5))
+            pkt_len = struct.unpack("<I", vid.recv(4))[0]
+            self.assertEqual(pkt_len, len(sample_p3) + 1)
+            self.assertEqual(vid.recv(pkt_len), b"\x00" + sample_p3)
 
             ctrl.close()
             vid.close()
@@ -5611,6 +5619,104 @@ class CarPlayUxFlowTests(unittest.TestCase):
         self.assertEqual(len(clk_frames), 1)
         self.assertEqual(clk_frames[0][0], ECBTP_CMD_CLOCK_STRING)
         self.assertRegex(clk_frames[0][1].decode("ascii"), r"^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2}:\d{3}$")
+
+    def test_ios15_carplay_features_avahi_and_iap2_handshake(self) -> None:
+        import plistlib
+        from relay.carplay_engine import (
+            CarPlayInfoBuilder,
+            CarPlayMediaSession,
+            IAP2Message,
+            IAP2Parameter,
+            IAP2Session,
+            WirelessCarPlayEngine,
+        )
+        from relay.config import CarPlayEngineConfig
+
+        # 1. Bit 26 (0x04000000, MFiSAP auth) must stay set when audio is disabled (prevents iOS 15/16 -71754)
+        feats = CarPlayInfoBuilder.features(False)
+        self.assertEqual(feats & 0x04000000, 0x04000000)
+        self.assertEqual(f"0x{feats & 0xFFFFFFFF:x},0x{(feats >> 32) & 0xFFFFFFFF:x}", "0x5603a4e2,0x61")
+
+        # 2. Avahi daemon conf patcher enforces IPv4-only on wlan_phone
+        raw_conf = (
+            "[server]\n"
+            "use-ipv4=yes\n"
+            "use-ipv6=yes\n"
+            "#allow-interfaces=eth0\n"
+            "[wide-area]\n"
+            "enable-wide-area=yes\n"
+        )
+        patched = WirelessCarPlayEngine.patch_avahi_daemon_conf_text(raw_conf, allow_interface="wlan_phone")
+        self.assertIn("use-ipv4=yes\n", patched)
+        self.assertIn("use-ipv6=no\n", patched)
+        self.assertIn("allow-interfaces=wlan_phone\n", patched)
+        self.assertIn("publish-aaaa-on-ipv4=no\n", patched)
+        self.assertNotIn("use-ipv6=yes", patched)
+        # Idempotent on second pass
+        self.assertEqual(
+            WirelessCarPlayEngine.patch_avahi_daemon_conf_text(patched, allow_interface="wlan_phone"),
+            patched,
+        )
+
+        # 3. Initial SETUP echoes proposed features cleanly (omits iAPChannel if iOS 15 didn't propose it)
+        cfg = CarPlayEngineConfig(corner_masks=True)
+        media = CarPlayMediaSession(
+            bind_host="127.0.0.1",
+            secret=b"\x11" * 32,
+            peer_ip="127.0.0.1",
+            on_video_h264=lambda _: None,
+            config=cfg,
+        )
+        try:
+            body_ios15 = plistlib.dumps({"timingPort": 0, "features": ["viewAreas", "cornerMasks"]}, fmt=plistlib.FMT_BINARY)
+            reply_ios15 = plistlib.loads(media.setup(body_ios15))
+            self.assertEqual(reply_ios15["enabledFeatures"], ["viewAreas", "cornerMasks"])
+            self.assertNotIn("iAPChannel", reply_ios15["enabledFeatures"])
+        finally:
+            media.stop()
+
+        # 4. 0x4300 duplicate debounce + immediate fire when wireless t1 flips 0 -> 1
+        sent_wire: list[bytes] = []
+
+        class _FakeId:
+            certificate_chain = b"\x01"
+            def sign(self, data: bytes) -> bytes:
+                return b"\x02" * 64
+
+        sess = IAP2Session(
+            config=cfg,
+            identity=_FakeId(),  # type: ignore[arg-type]
+            device_id="B0:06:EC:2E:C5:37",
+            send_bytes=sent_wire.append,
+        )
+        sess.linked = True
+        sess.authenticated = True
+        sess.identified = True
+        msg_t1_0 = IAP2Message(
+            0x4300,
+            [
+                IAP2Parameter(0, IAP2Parameter(0, b"\x00").encoded()),
+                IAP2Parameter(1, IAP2Parameter(0, b"\x00").encoded()),
+            ],
+        )
+        msg_t1_1 = IAP2Message(
+            0x4300,
+            [
+                IAP2Parameter(0, IAP2Parameter(0, b"\x00").encoded()),
+                IAP2Parameter(1, IAP2Parameter(0, b"\x01").encoded()),
+            ],
+        )
+        sess._handle_message(msg_t1_0)
+        self.assertEqual(len(sent_wire), 1)
+        # Immediate duplicate t1=0 within 0.8s is debounced
+        sess._handle_message(msg_t1_0)
+        self.assertEqual(len(sent_wire), 1)
+        # Flipping t1 0 -> 1 fires immediately without waiting for debounce
+        sess._handle_message(msg_t1_1)
+        self.assertEqual(len(sent_wire), 2)
+        # Duplicate t1=1 within 0.8s is debounced
+        sess._handle_message(msg_t1_1)
+        self.assertEqual(len(sent_wire), 2)
 
 
 if __name__ == "__main__":

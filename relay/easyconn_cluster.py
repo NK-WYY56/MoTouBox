@@ -487,9 +487,19 @@ class EasyConnProtocol:
 
     @staticmethod
     def encode_h264_packet(annex_b: bytes) -> bytes:
-        if len(annex_b) <= 4 or len(annex_b) > MAX_H264_PAYLOAD or annex_b[:4] != b"\x00\x00\x00\x01":
+        if not annex_b or len(annex_b) > MAX_H264_PAYLOAD:
             raise ValueError("Invalid Annex-B H.264 frame for EasyConn")
-        return struct.pack("<I", len(annex_b)) + annex_b
+        if annex_b[:4] == b"\x00\x00\x00\x01":
+            if len(annex_b) <= 4:
+                raise ValueError("Invalid Annex-B H.264 frame for EasyConn")
+            normalized = annex_b
+        elif annex_b[:3] == b"\x00\x00\x01":
+            if len(annex_b) <= 3:
+                raise ValueError("Invalid Annex-B H.264 frame for EasyConn")
+            normalized = b"\x00" + annex_b
+        else:
+            raise ValueError("Invalid Annex-B H.264 frame for EasyConn")
+        return struct.pack("<I", len(normalized)) + normalized
 
 
 def discover_bike_gateways(route_file: str = "/proc/net/route", prefer_iface: str = "wlan_bike") -> list[str]:
@@ -1138,7 +1148,18 @@ class EasyConnClusterServer:
         if cmd == AUX_DATA_NEXT:
             frame = self._await_next_frame(0.045)
             if frame is not None:
-                self._send_aux(sock, wlock, EasyConnProtocol.encode_h264_packet(frame))
+                try:
+                    pkt = EasyConnProtocol.encode_h264_packet(frame)
+                except ValueError as exc:
+                    logger.warning(
+                        "EasyConn skipping invalid H.264 frame (%dB, head=%s): %s",
+                        len(frame),
+                        frame[:8].hex(),
+                        exc,
+                    )
+                    self._send_aux(sock, wlock, b"\x00\x00\x00\x00")
+                    return
+                self._send_aux(sock, wlock, pkt)
                 self.total_frames_streamed += 1
                 self.total_bytes_streamed += len(frame)
             else:
